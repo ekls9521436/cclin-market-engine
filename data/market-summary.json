@@ -1,0 +1,39 @@
+{
+  "updatedAt": "2026-12-28",
+  "version": "1.0.0",
+  "note": "示範數據（台北市中山區）。未來可透過 scripts/build-summary.js 讀取 data/raw/ 實價登錄原始檔自動更新，並擴充其他台北市行政區與新北市。",
+  "districts": {
+    "中山區": {
+      "city": "台北市",
+      "district": "中山區",
+      "sampleCount": 1248,
+      "avgUnitPrice": {
+        "電梯大樓": 94.8,
+        "華廈": 82.9,
+        "公寓": 75.4,
+        "套房": 91.2,
+        "其他": 78.0
+      },
+      "popularTypes": [
+        { "name": "電梯大樓", "ratio": 52.4 },
+        { "name": "華廈", "ratio": 24.8 },
+        { "name": "公寓", "ratio": 13.6 },
+        { "name": "套房", "ratio": 7.2 },
+        { "name": "其他", "ratio": 2.0 }
+      ],
+      "popularSizeRanges": [
+        { "range": "15坪以下", "min": 0, "max": 15, "ratio": 14.2 },
+        { "range": "15-25坪", "min": 15, "max": 25, "ratio": 29.5 },
+        { "range": "25-35坪", "min": 25, "max": 35, "ratio": 26.8 },
+        { "range": "35-50坪", "min": 35, "max": 50, "ratio": 19.7 },
+        { "range": "50坪以上", "min": 50, "max": null, "ratio": 9.8 }
+      ],
+      "popularPriceRanges": [
+        { "range": "1500萬以下", "min": 0, "max": 1500, "ratio": 15.6 },
+        { "range": "1500-2500萬", "min": 1500, "max": 2500, "ratio": 31.4 },
+        { "range": "2500-3500萬", "min": 2500, "max": 3500, "ratio": 28.2 },
+        { "range": "3500萬以上", "min": 3500, "max": null, "ratio": 24.8 }
+      ]
+    }
+  }
+}
