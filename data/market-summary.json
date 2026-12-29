@@ -1,9 +1,103 @@
 {
   "updatedAt": "2026-12-29",
-  "engine": "房地產市調引擎 V1.0.2",
-  "version": "1.0.2",
+  "engine": "房地產市調引擎 V1.0.3",
+  "version": "1.0.3",
   "windowMonths": 6,
-  "note": "示範數據（台北市中山區）。由 GitHub Actions 每週三自動抓取雙北資料、去重累積近 6 個月於 data/archive/ 後更新此檔。",
+  "note": "示範數據（V1.0.3 三層彙總：national 全台 / cities 22 縣市 / districts 雙北 41 區）。由 GitHub Actions 每週三自動抓取、去重累積近 6 個月於 data/archive/ 後更新此檔。",
+  "national": {
+    "scope": "national",
+    "label": "全台",
+    "sampleCount": 1248,
+    "avgUnitPrice": {
+      "電梯大樓": 94.8,
+      "華廈": 82.9,
+      "公寓": 75.4,
+      "套房": 91.2,
+      "其他": 78.0
+    },
+    "medianUnitPrice": {
+      "電梯大樓": 93.5,
+      "華廈": 81.8,
+      "公寓": 74.2,
+      "套房": 89.6,
+      "其他": 76.5
+    },
+    "priceRangeP25P75": {
+      "電梯大樓": { "p25": 86.2, "p75": 102.4 },
+      "華廈": { "p25": 76.5, "p75": 88.9 },
+      "公寓": { "p25": 68.4, "p75": 81.0 },
+      "套房": { "p25": 83.0, "p75": 98.5 },
+      "其他": { "p25": 70.0, "p75": 84.0 }
+    },
+    "popularTypes": [
+      { "name": "電梯大樓", "ratio": 52.4 },
+      { "name": "華廈", "ratio": 24.8 },
+      { "name": "公寓", "ratio": 13.6 },
+      { "name": "套房", "ratio": 7.2 },
+      { "name": "其他", "ratio": 2.0 }
+    ],
+    "popularSizeRanges": [
+      { "range": "15坪以下", "min": 0, "max": 15, "ratio": 14.2 },
+      { "range": "15-25坪", "min": 15, "max": 25, "ratio": 29.5 },
+      { "range": "25-35坪", "min": 25, "max": 35, "ratio": 26.8 },
+      { "range": "35-50坪", "min": 35, "max": 50, "ratio": 19.7 },
+      { "range": "50坪以上", "min": 50, "max": null, "ratio": 9.8 }
+    ],
+    "popularPriceRanges": [
+      { "range": "1500萬以下", "min": 0, "max": 1500, "ratio": 15.6 },
+      { "range": "1500-2500萬", "min": 1500, "max": 2500, "ratio": 31.4 },
+      { "range": "2500-3500萬", "min": 2500, "max": 3500, "ratio": 28.2 },
+      { "range": "3500萬以上", "min": 3500, "max": null, "ratio": 24.8 }
+    ]
+  },
+  "cities": {
+    "台北市": {
+      "city": "台北市",
+      "label": "台北市",
+      "sampleCount": 1248,
+      "avgUnitPrice": {
+        "電梯大樓": 94.8,
+        "華廈": 82.9,
+        "公寓": 75.4,
+        "套房": 91.2,
+        "其他": 78.0
+      },
+      "medianUnitPrice": {
+        "電梯大樓": 93.5,
+        "華廈": 81.8,
+        "公寓": 74.2,
+        "套房": 89.6,
+        "其他": 76.5
+      },
+      "priceRangeP25P75": {
+        "電梯大樓": { "p25": 86.2, "p75": 102.4 },
+        "華廈": { "p25": 76.5, "p75": 88.9 },
+        "公寓": { "p25": 68.4, "p75": 81.0 },
+        "套房": { "p25": 83.0, "p75": 98.5 },
+        "其他": { "p25": 70.0, "p75": 84.0 }
+      },
+      "popularTypes": [
+        { "name": "電梯大樓", "ratio": 52.4 },
+        { "name": "華廈", "ratio": 24.8 },
+        { "name": "公寓", "ratio": 13.6 },
+        { "name": "套房", "ratio": 7.2 },
+        { "name": "其他", "ratio": 2.0 }
+      ],
+      "popularSizeRanges": [
+        { "range": "15坪以下", "min": 0, "max": 15, "ratio": 14.2 },
+        { "range": "15-25坪", "min": 15, "max": 25, "ratio": 29.5 },
+        { "range": "25-35坪", "min": 25, "max": 35, "ratio": 26.8 },
+        { "range": "35-50坪", "min": 35, "max": 50, "ratio": 19.7 },
+        { "range": "50坪以上", "min": 50, "max": null, "ratio": 9.8 }
+      ],
+      "popularPriceRanges": [
+        { "range": "1500萬以下", "min": 0, "max": 1500, "ratio": 15.6 },
+        { "range": "1500-2500萬", "min": 1500, "max": 2500, "ratio": 31.4 },
+        { "range": "2500-3500萬", "min": 2500, "max": 3500, "ratio": 28.2 },
+        { "range": "3500萬以上", "min": 3500, "max": null, "ratio": 24.8 }
+      ]
+    }
+  },
   "districts": {
     "中山區": {
       "city": "台北市",

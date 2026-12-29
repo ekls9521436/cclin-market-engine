@@ -1,6 +1,6 @@
-# 房地產市調引擎 V1.0.2 (`cclin-market-engine`)
+# 房地產市調引擎 V1.0.3 (`cclin-market-engine`)
 
-獨立的實價登錄行情與配對算分引擎，透過 **GitHub Actions** 每週自動抓取官方資料、去重累積**近 6 個月** CSV，並經由 **GitHub Pages** 提供靜態 JSON 行情摘要與純前端算分函式，供 `C.C.LIN CRM` 直接串接使用。
+獨立的實價登錄行情與配對算分引擎，透過 **GitHub Actions** 每週自動抓取官方資料、去重累積**近 6 個月** CSV，並經由 **GitHub Pages** 提供靜態 JSON 行情摘要（**全台 / 22 縣市 / 雙北 41 區**三層彙總）與純前端算分函式，供 `C.C.LIN CRM` 直接串接使用。
 
 ## 專案結構
 
@@ -14,14 +14,28 @@ cclin-market-engine/
 │   ├── archive/                   # 【自動累積】近 6 個月去重精簡 CSV（UTF-8 BOM，Excel 直開）
 │   │   ├── taipei-rolling-6m.csv
 │   │   └── ntpc-rolling-6m.csv
-│   └── market-summary.json        # 最終行情摘要（V1.0.2，含中位數與常見區間 P25–P75）
+│   └── market-summary.json        # 三層彙總行情摘要（V1.0.3）
 ├── scripts/
 │   ├── fetch-raw.js               # 三源抓取腳本（1全國季報 / 2台北市API / 3新北市API）
-│   └── build-summary.js           # 多格式解析＋滾動 6 個月去重＋統計腳本
+│   └── build-summary.js           # 多格式解析＋滾動 6 個月去重＋三層統計腳本
 ├── engine/
-│   └── scoring.js                 # 純前端配對與市場接受度算分模組
+│   └── scoring.js                 # 純前端配對與市場接受度算分模組（維持 100% 相容）
 └── README.md
 ```
+
+## V1.0.3 核心升級：三層彙總與防跨縣市撞名
+
+`data/market-summary.json` 保留所有既有頂層欄位，並升級為三層彙總結構：
+
+1. **`national`（全台彙總）**：以所有通過近 N 個月視窗與去重的有效紀錄彙整（無資料時為 `null`）。
+2. **`cities`（台灣 22 縣市彙總）**：Key 為標準化後的縣市名（異體字 `臺` 統一轉 `台`），**僅輸出有實際資料的縣市**。CRM 端直接讀取 `cities["台北市"]`、`cities["新北市"]`，不另存重複欄位。
+3. **`districts`（嚴格限雙北 41 區）**：僅收錄 **台北 12 區**與 **新北 29 區**。外縣市同名行政區（如基隆市中山區、信義區、中正區）**只會計入 `cities[該縣市]` 與 `national`，絕不污染 `districts`**。
+
+縣市自動判定順序：
+1. 資料列本身含縣市欄位（`縣市` / `city`，正規化 `臺`→`台`）
+2. 地址開頭含台灣 22 縣市名稱
+3. 內政部實價登錄標準檔名前綴（如 `a_lvr_land` → `台北市`、`c_lvr_land` → `基隆市`、`b_lvr_land` → `台中市` 等 22 縣市代碼）
+4. 雙北行政區清單推斷或 `--city` 預設值
 
 ## 三大官方資料源
 
@@ -31,12 +45,14 @@ cclin-market-engine/
 | **2** | **台北市** | 官方 JSON API（臺北市實價周報） | 每 7 日（週三） | 預設自動抓取，自動排除租賃案件 |
 | **3** | **新北市** | 官方 OpenAPI CSV（買賣案件） | 每 10 日 | 預設自動抓取（涵蓋 29 區） |
 
-## 仲介實戰強化（V1.0.2）
+## 仲介實戰欄位（共用統計模組）
 
-- **滾動 6 個月自動累積（`data/archive/`）**：解決單週 API 輪播樣本太少、均價亂跳的問題，同時避免塞入多年舊資料拉低倉庫效能。存成 UTF-8 BOM CSV，想查明細直接用 Excel 打開不亂碼。
-- **保留所有 CRM 舊欄位相容，新增 2 個談價利器**：
-  - `medianUnitPrice`：各建物類型**中位數單價**（萬/坪，不受單筆豪宅或親友件拉偏）。
-  - `priceRangeP25P75`：各建物類型**常見成交單價區間**（中間 50% 買家實際買到的價格帶）。
+`national`、`cities[city]`、`districts[district]` 皆共用同一組核心統計：
+- `sampleCount`：有效去重成交筆數
+- `avgUnitPrice`：各建物類型平均單價（萬/坪）
+- `medianUnitPrice`：各建物類型**中位數單價**（萬/坪，防單筆豪宅／親友件拉偏）
+- `priceRangeP25P75`：各建物類型**常見成交區間**（P25–P75，中間 50% 買家實際買到的價格帶）
+- `popularTypes`、`popularSizeRanges`、`popularPriceRanges`：熱銷占比排行
 
 ## 自動化更新（GitHub Actions）
 
@@ -55,7 +71,7 @@ node scripts/fetch-raw.js --source both
 # 按需下載全國內政部季報（例：台北市 a、新北市 f）
 node scripts/fetch-raw.js --source moi --season 115S3 --cities a,f
 
-# 去重累積近 6 個月並重算 market-summary.json
+# 去重累積近 6 個月並產出三層彙總 market-summary.json
 node scripts/build-summary.js --all --months 6
 ```
 
@@ -63,4 +79,4 @@ node scripts/build-summary.js --all --months 6
 
 - 行情 JSON：`https://ekls9521436.github.io/cclin-market-engine/data/market-summary.json`
 - 算分模組：`https://ekls9521436.github.io/cclin-market-engine/engine/scoring.js`
-- V1.0.2 **完全向後相容**，CRM 端不用改即可直接運作。
+- V1.0.3 **100% 向下相容** `engine/scoring.js` 與既有 `districts` 結構，CRM 不需修改既有算分邏輯。

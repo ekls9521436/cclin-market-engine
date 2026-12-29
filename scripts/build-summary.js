@@ -33,8 +33,42 @@ const DEFAULT_ARCHIVE_DIR = path.join(ROOT_DIR, 'data', 'archive');
 const DEFAULT_OUTPUT_FILE = path.join(ROOT_DIR, 'data', 'market-summary.json');
 const SQM_TO_PING = 0.3025;
 const UTF8_BOM = '\uFEFF';
-const ENGINE_LABEL = '房地產市調引擎 V1.0.2';
-const ENGINE_VERSION = '1.0.2';
+const ENGINE_LABEL = '房地產市調引擎 V1.0.3';
+const ENGINE_VERSION = '1.0.3';
+
+const TAIWAN_CITIES = [
+  '台北市', '新北市', '基隆市', '桃園市', '新竹市', '新竹縣',
+  '苗栗縣', '台中市', '彰化縣', '南投縣', '雲林縣', '嘉義市',
+  '嘉義縣', '台南市', '高雄市', '屏東縣', '宜蘭縣', '花蓮縣',
+  '台東縣', '澎湖縣', '金門縣', '連江縣',
+];
+
+const TAIWAN_CITY_SET = new Set(TAIWAN_CITIES);
+
+const MOI_CITY_CODE_MAP = {
+  a: '台北市',
+  b: '台中市',
+  c: '基隆市',
+  d: '台南市',
+  e: '高雄市',
+  f: '新北市',
+  g: '宜蘭縣',
+  h: '桃園市',
+  i: '嘉義市',
+  j: '新竹縣',
+  k: '苗栗縣',
+  m: '南投縣',
+  n: '彰化縣',
+  o: '新竹市',
+  p: '雲林縣',
+  q: '嘉義縣',
+  t: '屏東縣',
+  u: '花蓮縣',
+  v: '台東縣',
+  w: '金門縣',
+  x: '澎湖縣',
+  z: '連江縣',
+};
 
 const ARCHIVE_HEADERS = [
   'dedupKey',
@@ -264,10 +298,62 @@ function normalizeBuildingType(rawType) {
   return '其他';
 }
 
+function normalizeCityName(raw) {
+  const s = String(raw || '').trim().replace(/臺/g, '台');
+  if (!s) return '';
+  if (TAIWAN_CITY_SET.has(s)) return s;
+  return s;
+}
+
+function detectCityFromAddress(address) {
+  const s = String(address || '').trim().replace(/臺/g, '台');
+  if (!s) return '';
+  for (const city of TAIWAN_CITIES) {
+    if (s.startsWith(city)) return city;
+  }
+  return '';
+}
+
+function detectCityFromFileName(fileName) {
+  const base = path.basename(String(fileName || '')).toLowerCase();
+  if (!base) return '';
+
+  // 內政部標準檔名前綴，例：a_lvr_land_a.csv / f_lvr_land_a.csv
+  let m = base.match(/^([a-z])_lvr_land/);
+  if (m && MOI_CITY_CODE_MAP[m[1]]) {
+    return MOI_CITY_CODE_MAP[m[1]];
+  }
+
+  // fetch-raw.js 下載命名，例：moi-115s3-a.csv
+  m = base.match(/^moi-\d+s\d+-([a-z])(?:\.|$|-)/);
+  if (m && MOI_CITY_CODE_MAP[m[1]]) {
+    return MOI_CITY_CODE_MAP[m[1]];
+  }
+
+  return '';
+}
+
+function resolveCity(row, address, district, sourceFileName, fallbackCity) {
+  // (1) 資料列本身有縣市欄位
+  const rowCity = normalizeCityName(pickField(row, ['縣市', 'city']));
+  if (rowCity) return rowCity;
+
+  // (2) 地址開頭含台灣 22 縣市名稱
+  const addrCity = detectCityFromAddress(address);
+  if (addrCity) return addrCity;
+
+  // (3) 內政部實價登錄標準檔名前綴
+  const fileCity = detectCityFromFileName(sourceFileName);
+  if (fileCity) return fileCity;
+
+  // (4) 雙北行政區推斷或預設 fallbackCity
+  return inferCity(district, normalizeCityName(fallbackCity));
+}
+
 function inferCity(district, fallbackCity) {
   if (TAIPEI_DISTRICTS.has(district)) return '台北市';
   if (NEW_TAIPEI_DISTRICTS.has(district)) return '新北市';
-  return fallbackCity;
+  return normalizeCityName(fallbackCity);
 }
 
 function pickField(row, keys) {
@@ -346,7 +432,7 @@ function makeDedupKey(rec) {
  * 將單筆實價登錄原始資料列轉成標準格式。
  * 相容 4 種格式：archive CSV / 內政部季報 / 臺北市實價周報 / 新北市 OpenAPI
  */
-function normalizeRecord(row, fallbackCity) {
+function normalizeRecord(row, fallbackCity, options = {}) {
   const district = String(
     pickField(row, ['鄉鎮市區', '行政區(DISTRICT)', '行政區', 'DISTRICT', 'district'])
   ).trim();
@@ -456,7 +542,6 @@ function normalizeRecord(row, fallbackCity) {
     return null;
   }
 
-  const city = String(pickField(row, ['縣市', 'city'])).trim() || inferCity(district, fallbackCity);
   const tradeDate = parseTradeDate(
     pickField(row, ['tradeDate', '交易年月日', '交易年月(SDATE)', '交易年月', 'SDATE', 'sdate', 'rps07_yyymmddroc'])
   );
@@ -471,6 +556,7 @@ function normalizeRecord(row, fallbackCity) {
       'rps02',
     ])
   ).trim();
+  const city = resolveCity(row, address, district, options.sourceFileName, fallbackCity);
   const floor = String(
     pickField(row, ['floor', '移轉層次', '移轉層次(SBUILD)', 'SBUILD', 'sbuild', 'rps09'])
   ).trim();
@@ -535,9 +621,11 @@ function findBucket(value, buckets) {
   return buckets[buckets.length - 1];
 }
 
-function computeDistrictSummary(district, records) {
+/**
+ * 共用核心統計函式：計算單一集合紀錄的 sampleCount、平均/中位數單價、P25–P75 區間與熱銷排行
+ */
+function computeStatsBlock(records) {
   const count = records.length;
-  const city = records[0]?.city || inferCity(district, '台北市');
 
   // 1. 各建物類型單價（平均 / 中位數 / P25–P75 常見區間）與占比
   const typeStats = new Map();
@@ -596,8 +684,6 @@ function computeDistrictSummary(district, records) {
   })).sort((a, b) => b.ratio - a.ratio);
 
   return {
-    city,
-    district,
     sampleCount: count,
     avgUnitPrice,
     medianUnitPrice,
@@ -605,6 +691,112 @@ function computeDistrictSummary(district, records) {
     popularTypes,
     popularSizeRanges,
     popularPriceRanges,
+  };
+}
+
+function computeDistrictSummary(district, records) {
+  const city = normalizeCityName(records[0]?.city) || inferCity(district, '台北市');
+  return {
+    city,
+    district,
+    ...computeStatsBlock(records),
+  };
+}
+
+function computeCitySummary(city, records) {
+  const normalizedCity = normalizeCityName(city);
+  return {
+    city: normalizedCity,
+    label: normalizedCity,
+    ...computeStatsBlock(records),
+  };
+}
+
+function computeNationalSummary(records) {
+  if (!records || records.length === 0) return null;
+  return {
+    scope: 'national',
+    label: '全台',
+    ...computeStatsBlock(records),
+  };
+}
+
+/**
+ * 判斷紀錄是否屬於雙北 41 區（嚴格防跨縣市同名行政區污染）
+ */
+function isDualCityDistrictRecord(rec) {
+  const city = normalizeCityName(rec?.city);
+  const district = String(rec?.district || '').trim();
+  if (!district) return false;
+  if (city === '台北市' && TAIPEI_DISTRICTS.has(district)) return true;
+  if (city === '新北市' && NEW_TAIPEI_DISTRICTS.has(district)) return true;
+  return false;
+}
+
+/**
+ * 建立 V1.0.3 三層彙總結構：national / cities / districts
+ */
+function buildMarketSummary(merged, options = {}) {
+  const {
+    all = true,
+    targetDistricts = ['中山區'],
+    months = 6,
+    existingDistricts = {},
+    existingCities = {},
+    updatedAt = new Date().toISOString().slice(0, 10),
+  } = options;
+
+  const targetSet = new Set(targetDistricts);
+
+  // 1. 全台彙總
+  const national = computeNationalSummary(merged);
+
+  // 2. 台灣 22 縣市彙總（僅輸出有實際資料的縣市）
+  const cityGroups = new Map();
+  for (const rec of merged) {
+    const city = normalizeCityName(rec.city);
+    if (!TAIWAN_CITY_SET.has(city)) continue;
+    const list = cityGroups.get(city) || [];
+    list.push(rec);
+    cityGroups.set(city, list);
+  }
+
+  const nextCities = { ...existingCities };
+  for (const city of TAIWAN_CITIES) {
+    const list = cityGroups.get(city);
+    if (list && list.length > 0) {
+      nextCities[city] = computeCitySummary(city, list);
+    }
+  }
+
+  // 3. 雙北 41 區彙總（嚴格排除外縣市同名行政區）
+  const districtGroups = new Map();
+  for (const rec of merged) {
+    if (!isDualCityDistrictRecord(rec)) continue;
+    if (!all && !targetSet.has(rec.district)) continue;
+    const list = districtGroups.get(rec.district) || [];
+    list.push(rec);
+    districtGroups.set(rec.district, list);
+  }
+
+  const nextDistricts = { ...existingDistricts };
+  for (const [district, list] of districtGroups.entries()) {
+    nextDistricts[district] = computeDistrictSummary(district, list);
+  }
+
+  return {
+    updatedAt,
+    engine: ENGINE_LABEL,
+    version: ENGINE_VERSION,
+    windowMonths: months,
+    note: `由 scripts/build-summary.js 依近 ${months} 個月去重實價登錄資料自動計算產生（含全台、縣市與雙北 41 區三層彙總）。`,
+    national,
+    cities: nextCities,
+    districts: nextDistricts,
+    _meta: {
+      cityCount: cityGroups.size,
+      districtCount: districtGroups.size,
+    },
   };
 }
 
@@ -634,7 +826,7 @@ function loadRecordsFromDir(dir, fallbackCity) {
     }
 
     for (const row of rawRows) {
-      const normalized = normalizeRecord(row, fallbackCity);
+      const normalized = normalizeRecord(row, fallbackCity, { sourceFileName: file });
       if (normalized) records.push(normalized);
     }
   }
@@ -649,9 +841,10 @@ function writeRollingArchives(archiveDir, records, months) {
   const other = [];
 
   for (const rec of records) {
-    if (rec.city === '台北市' || rec.city === '臺北市') {
+    const city = normalizeCityName(rec.city);
+    if (city === '台北市') {
       taipei.push(rec);
-    } else if (rec.city === '新北市') {
+    } else if (city === '新北市') {
       ntpc.push(rec);
     } else {
       other.push(rec);
@@ -702,53 +895,39 @@ function main() {
     }
   }
 
-  const targetSet = new Set(args.districts);
-  const grouped = new Map();
-
-  for (const rec of merged) {
-    if (!args.all && !targetSet.has(rec.district)) continue;
-    const list = grouped.get(rec.district) || [];
-    list.push(rec);
-    grouped.set(rec.district, list);
-  }
-
-  if (grouped.size === 0) {
-    console.warn(
-      `[build-summary] 已處理 ${totalFiles} 個檔案（近 ${args.months} 個月去重有效筆數 ${merged.length}），` +
-      `但找不到符合行政區 [${args.all ? '全部' : args.districts.join(', ')}] 的資料。`
-    );
+  if (merged.length === 0) {
+    console.warn(`[build-summary] 已處理 ${totalFiles} 個檔案，但近 ${args.months} 個月內無有效資料。`);
     return;
   }
 
   let existingDistricts = {};
+  let existingCities = {};
   if (args.merge && fs.existsSync(args.outputFile)) {
     try {
       const existing = JSON.parse(fs.readFileSync(args.outputFile, 'utf8'));
       existingDistricts = existing.districts || {};
+      existingCities = existing.cities || {};
     } catch (err) {
       console.warn(`[build-summary] 讀取既有檔案失敗，將忽略 --merge：${err.message}`);
     }
   }
 
-  const nextDistricts = { ...existingDistricts };
-  for (const [district, list] of grouped.entries()) {
-    nextDistricts[district] = computeDistrictSummary(district, list);
-  }
-
-  const output = {
-    updatedAt: new Date().toISOString().slice(0, 10),
-    engine: ENGINE_LABEL,
-    version: ENGINE_VERSION,
-    windowMonths: args.months,
-    note: `由 scripts/build-summary.js 依近 ${args.months} 個月去重實價登錄資料自動計算產生。`,
-    districts: nextDistricts,
-  };
+  const built = buildMarketSummary(merged, {
+    all: args.all,
+    targetDistricts: args.districts,
+    months: args.months,
+    existingDistricts,
+    existingCities,
+  });
+  const { _meta, ...output } = built;
 
   fs.mkdirSync(path.dirname(args.outputFile), { recursive: true });
   fs.writeFileSync(args.outputFile, `${JSON.stringify(output, null, 2)}\n`, 'utf8');
 
   console.log(`[build-summary] 完成！${ENGINE_LABEL}（統計區間：近 ${args.months} 個月，去重後共 ${merged.length} 筆）`);
-  console.log(`[build-summary] 涵蓋行政區數：${grouped.size} 區 -> ${args.outputFile}`);
+  console.log(
+    `[build-summary] 涵蓋縣市：${_meta.cityCount} 個｜雙北行政區：${_meta.districtCount} 區 -> ${args.outputFile}`
+  );
 }
 
 if (require.main === module) {
@@ -756,11 +935,24 @@ if (require.main === module) {
 }
 
 module.exports = {
+  TAIWAN_CITIES,
+  MOI_CITY_CODE_MAP,
+  TAIPEI_DISTRICTS,
+  NEW_TAIPEI_DISTRICTS,
   parseCsv,
   parseTradeDate,
   normalizeBuildingType,
+  normalizeCityName,
+  detectCityFromAddress,
+  detectCityFromFileName,
+  resolveCity,
   normalizeRecord,
   deduplicateAndFilterWindow,
+  isDualCityDistrictRecord,
+  computeStatsBlock,
   computeDistrictSummary,
+  computeCitySummary,
+  computeNationalSummary,
+  buildMarketSummary,
   toCsvText,
 };
