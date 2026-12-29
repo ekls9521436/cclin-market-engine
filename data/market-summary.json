@@ -1,6 +1,7 @@
 {
-  "updatedAt": "2026-12-28",
-  "version": "1.0.0",
+  "updatedAt": "2026-12-29",
+  "engine": "房地產市調引擎 V1.1.0",
+  "version": "1.1.0",
   "note": "示範數據（台北市中山區）。未來可透過 scripts/build-summary.js 讀取 data/raw/ 實價登錄原始檔自動更新，並擴充其他台北市行政區與新北市。",
   "districts": {
     "中山區": {

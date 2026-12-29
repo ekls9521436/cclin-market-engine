@@ -212,52 +212,126 @@ function inferCity(district, fallbackCity) {
   return fallbackCity;
 }
 
+function pickField(row, keys) {
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(row, key)) {
+      const val = row[key];
+      if (val !== undefined && val !== null && String(val).trim() !== '') {
+        return val;
+      }
+    }
+  }
+  return '';
+}
+
 /**
- * 將單筆實價登錄原始資料列（支援內政部中文欄位或常見英文鍵名）轉成標準格式
+ * 將單筆實價登錄原始資料列轉成標準格式。
+ * 同時相容 3 種官方格式：
+ *   1. 內政部實價登錄季報 CSV（中文欄位，單位：m² / 元）
+ *   2. 臺北市實價周報 CSV / data.taipei API（CASE_T / DISTRICT / FAREA / TPRICE / UPRICE，單位：坪 / 萬元）
+ *   3. 新北市資料開放平臺 OpenAPI CSV / JSON（district / rps01 / rps11 / rps15_area / rps21_amountsunitdollars）
  */
 function normalizeRecord(row, fallbackCity) {
-  const district = (
-    row['鄉鎮市區'] ||
-    row.district ||
-    ''
+  const district = String(
+    pickField(row, ['鄉鎮市區', '行政區(DISTRICT)', '行政區', 'DISTRICT', 'district'])
   ).trim();
   if (!district) return null;
 
+  // 若有「成交案件類型」欄位（臺北市實價周報混有買賣／預售屋／租賃），排除租賃案件
+  const caseType = String(
+    pickField(row, ['成交案件類型(CASE_T)', '成交案件類型', 'CASE_T', 'case_t'])
+  ).trim();
+  if (caseType && caseType.includes('租賃')) {
+    return null;
+  }
+
   // 若有「交易標的」欄位，僅納入包含房地或建物的住宅類交易（排除純土地/純車位）
-  const tradeTarget = String(row['交易標的'] || row.target || '').trim();
+  const tradeTarget = String(
+    pickField(row, [
+      '交易標的',
+      '交易標的/租賃標的(CASE_F)',
+      '交易標的/租賃標的',
+      'CASE_F',
+      'case_f',
+      'rps01',
+      'target',
+    ])
+  ).trim();
   if (tradeTarget && !tradeTarget.includes('房地') && !tradeTarget.includes('建物')) {
     return null;
   }
 
-  const buildingType = normalizeBuildingType(row['建物型態'] || row.buildingType || row.type);
+  const buildingType = normalizeBuildingType(
+    pickField(row, ['建物型態', '建物型態(BUITYPE)', 'BUITYPE', 'buitype', 'rps11', 'buildingType', 'type'])
+  );
 
-  // 面積（坪）
-  let areaPing = toNumber(row['建物坪數'] || row.areaPing || row.size);
+  // 面積（坪）：優先讀取已是「坪」的欄位（如臺北市周報 FAREA），否則將 m² 換算為坪
+  let areaPing = toNumber(
+    pickField(row, [
+      '建物移轉總面積(坪)/租賃總面積(坪)(FAREA)',
+      '建物移轉總面積(坪)',
+      '建物坪數',
+      'FAREA',
+      'farea',
+      'areaPing',
+      'size',
+    ])
+  );
   if (!Number.isFinite(areaPing)) {
-    const areaSqm = toNumber(row['建物移轉總面積平方公尺'] || row.areaSqm);
+    const areaSqm = toNumber(
+      pickField(row, ['建物移轉總面積平方公尺', 'rps15_area', 'areaSqm'])
+    );
     if (Number.isFinite(areaSqm)) {
       areaPing = areaSqm * SQM_TO_PING;
     }
   }
 
-  // 總價（萬元）
-  let totalPriceWan = toNumber(row['總價萬元'] || row.totalPriceWan || row.price);
+  // 總價（萬元）：優先讀取已是「萬元」的欄位（如臺北市周報 TPRICE），否則將元換算為萬元
+  let totalPriceWan = toNumber(
+    pickField(row, [
+      '交易總價(萬元)/租賃總價(萬元)(TPRICE)',
+      '交易總價(萬元)',
+      '總價萬元',
+      'TPRICE',
+      'tprice',
+      'totalPriceWan',
+      'price',
+    ])
+  );
   if (!Number.isFinite(totalPriceWan)) {
-    const totalPriceNtd = toNumber(row['總價元'] || row.totalPriceNtd || row.totalPrice);
+    const totalPriceNtd = toNumber(
+      pickField(row, ['總價元', 'rps21_amountsunitdollars', 'totalPriceNtd', 'totalPrice'])
+    );
     if (Number.isFinite(totalPriceNtd)) {
       totalPriceWan = totalPriceNtd / 10000;
     }
   }
 
-  // 單價（萬/坪）
-  let unitPriceWan = toNumber(row['單價萬坪'] || row.unitPriceWan);
+  // 單價（萬/坪）：優先讀取已是「萬元/坪」的欄位（如臺北市周報 UPRICE），否則換算或由總價/坪數反推
+  let unitPriceWan = toNumber(
+    pickField(row, [
+      '交易單價(萬元/坪)/租賃單價(元/坪)(UPRICE)',
+      '交易單價(萬元/坪)',
+      '單價萬坪',
+      'UPRICE',
+      'uprice',
+      'unitPriceWan',
+    ])
+  );
   if (!Number.isFinite(unitPriceWan)) {
-    const unitPriceSqm = toNumber(row['單價元平方公尺'] || row.unitPricePerSqm);
+    const unitPriceSqm = toNumber(
+      pickField(row, ['單價元平方公尺', 'rps22_amountsunitdollars', 'unitPricePerSqm'])
+    );
     if (Number.isFinite(unitPriceSqm) && unitPriceSqm > 0) {
       unitPriceWan = (unitPriceSqm / SQM_TO_PING) / 10000;
     } else if (Number.isFinite(totalPriceWan) && Number.isFinite(areaPing) && areaPing > 0) {
       unitPriceWan = totalPriceWan / areaPing;
     }
+  }
+
+  // 若單價異常缺失或為 0，用總價/坪數補算
+  if ((!Number.isFinite(unitPriceWan) || unitPriceWan <= 0) && totalPriceWan > 0 && areaPing > 0) {
+    unitPriceWan = totalPriceWan / areaPing;
   }
 
   if (
@@ -268,7 +342,7 @@ function normalizeRecord(row, fallbackCity) {
     return null;
   }
 
-  const city = (row['縣市'] || row.city || '').trim() || inferCity(district, fallbackCity);
+  const city = String(pickField(row, ['縣市', 'city'])).trim() || inferCity(district, fallbackCity);
 
   return {
     city,
@@ -374,7 +448,9 @@ function loadRawRecords(inputDir, fallbackCity) {
       rawRows = parseCsv(content);
     } else if (file.toLowerCase().endsWith('.json')) {
       const parsed = JSON.parse(content);
-      rawRows = Array.isArray(parsed) ? parsed : (parsed.data || parsed.records || []);
+      rawRows = Array.isArray(parsed)
+        ? parsed
+        : (parsed.data || parsed.records || parsed.result?.results || []);
     }
 
     for (const row of rawRows) {
@@ -431,8 +507,9 @@ function main() {
 
   const output = {
     updatedAt: new Date().toISOString().slice(0, 10),
-    version: '1.0.0',
-    note: '由 scripts/build-summary.js 依實價登錄原始檔自動計算產生。',
+    engine: '房地產市調引擎 V1.1.0',
+    version: '1.1.0',
+    note: '由 scripts/build-summary.js 依雙北實價登錄原始檔自動計算產生。',
     districts: nextDistricts,
   };
 
