@@ -1,0 +1,88 @@
+name: Update Market Summary
+
+on:
+  schedule:
+    # 每週三台灣時間上午 10:00（UTC 02:00）自動抓取並更新行情
+    - cron: '0 2 * * 3'
+  workflow_dispatch:
+    inputs:
+      source:
+        description: '資料來源（預設 all：雙北即時＋全台 22 縣市內政部季報）'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - both
+          - taipei
+          - ntpc
+          - moi
+          - skip
+      cities:
+        description: '內政部季報縣市代碼（預設全台 22 縣市）'
+        required: false
+        default: 'a,b,c,d,e,f,g,h,i,j,k,m,n,o,p,q,t,u,v,w,x,z'
+        type: string
+      season:
+        description: '內政部季報期別（留空自動推算上一季，例：114S4 或 115S1）'
+        required: false
+        default: ''
+        type: string
+      months:
+        description: '滾動統計月數（預設近 6 個月）'
+        required: false
+        default: '6'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  update-market:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Fetch raw real-estate data
+        env:
+          INPUT_SOURCE: ${{ inputs.source || 'all' }}
+          INPUT_CITIES: ${{ inputs.cities || 'a,b,c,d,e,f,g,h,i,j,k,m,n,o,p,q,t,u,v,w,x,z' }}
+          INPUT_SEASON: ${{ inputs.season || '' }}
+        run: |
+          if [ "$INPUT_SOURCE" = "skip" ]; then
+            echo "跳過抓檔，直接使用既有資料重算。"
+            exit 0
+          fi
+          ARGS="--source $INPUT_SOURCE --cities $INPUT_CITIES"
+          if [ -n "$INPUT_SEASON" ]; then
+            ARGS="$ARGS --season $INPUT_SEASON"
+          fi
+          echo "執行：node scripts/fetch-raw.js $ARGS"
+          node scripts/fetch-raw.js $ARGS
+
+      - name: Build rolling market summary (V1.0.3)
+        env:
+          INPUT_MONTHS: ${{ inputs.months || '6' }}
+        run: |
+          node scripts/build-summary.js --all --months "$INPUT_MONTHS"
+
+      - name: Commit and push updated summary
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/market-summary.json
+          if [ -d data/archive ]; then
+            git add data/archive/
+          fi
+          if git diff --cached --quiet; then
+            echo "沒有新的統計數據變動，無需提交。"
+          else
+            git commit -m "chore(data): update market-summary.json ($(date -u +%Y-%m-%d))"
+            git push
+          fi
