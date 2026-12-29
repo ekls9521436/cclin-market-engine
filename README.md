@@ -1,4 +1,4 @@
-# 房地產市調引擎 V1.0.3 (`cclin-market-engine`)
+# 房地產市調引擎 V1.0.4 (`cclin-market-engine`)
 
 獨立的實價登錄行情與配對算分引擎，透過 **GitHub Actions** 每週自動抓取官方資料、去重累積**近 6 個月** CSV，並經由 **GitHub Pages** 提供靜態 JSON 行情摘要（**全台 / 22 縣市 / 雙北 41 區**三層彙總）與純前端算分函式，供 `C.C.LIN CRM` 直接串接使用。
 
@@ -14,7 +14,7 @@ cclin-market-engine/
 │   ├── archive/                   # 【自動累積】近 6 個月去重精簡 CSV（UTF-8 BOM，Excel 直開）
 │   │   ├── taipei-rolling-6m.csv
 │   │   └── ntpc-rolling-6m.csv
-│   └── market-summary.json        # 三層彙總行情摘要（V1.0.3）
+│   └── market-summary.json        # 三層彙總行情摘要（V1.0.4，含成交起迄日期）
 ├── scripts/
 │   ├── fetch-raw.js               # 三源抓取腳本（1全國季報 / 2台北市API / 3新北市API）
 │   └── build-summary.js           # 多格式解析＋滾動 6 個月去重＋三層統計腳本
@@ -23,7 +23,15 @@ cclin-market-engine/
 └── README.md
 ```
 
-## V1.0.3 核心升級：三層彙總與防跨縣市撞名
+## V1.0.4 核心升級：實際成交起迄日期
+
+在頂層、`national`、`cities[city]`、`districts[district]` 均新增兩個標準欄位（完全保留既有欄位不變）：
+- `oldestTradeDate`：該集合內最早一筆實際成交日期（統一西元 `YYYY-MM-DD`，若原始資料僅有年月則為 `YYYY-MM`）。
+- `latestTradeDate`：該集合內最晚一筆實際成交日期（格式同上）。
+
+供 `C.C.LIN CRM (v1.1.5)` 的 `formatMarketRefWindowLabel()` 直接顯示真實成交時間區間。
+
+## V1.0.3 三層彙總與防跨縣市撞名
 
 `data/market-summary.json` 保留所有既有頂層欄位，並升級為三層彙總結構：
 
@@ -49,6 +57,7 @@ cclin-market-engine/
 
 `national`、`cities[city]`、`districts[district]` 皆共用同一組核心統計：
 - `sampleCount`：有效去重成交筆數
+- `oldestTradeDate` / `latestTradeDate`：實際最早／最晚成交日期（`YYYY-MM-DD` 或 `YYYY-MM`）
 - `avgUnitPrice`：各建物類型平均單價（萬/坪）
 - `medianUnitPrice`：各建物類型**中位數單價**（萬/坪，防單筆豪宅／親友件拉偏）
 - `priceRangeP25P75`：各建物類型**常見成交區間**（P25–P75，中間 50% 買家實際買到的價格帶）

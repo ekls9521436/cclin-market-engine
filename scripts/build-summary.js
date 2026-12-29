@@ -33,8 +33,8 @@ const DEFAULT_ARCHIVE_DIR = path.join(ROOT_DIR, 'data', 'archive');
 const DEFAULT_OUTPUT_FILE = path.join(ROOT_DIR, 'data', 'market-summary.json');
 const SQM_TO_PING = 0.3025;
 const UTF8_BOM = '\uFEFF';
-const ENGINE_LABEL = '房地產市調引擎 V1.0.3';
-const ENGINE_VERSION = '1.0.3';
+const ENGINE_LABEL = '房地產市調引擎 V1.0.4';
+const ENGINE_VERSION = '1.0.4';
 
 const TAIWAN_CITIES = [
   '台北市', '新北市', '基隆市', '桃園市', '新竹市', '新竹縣',
@@ -415,6 +415,50 @@ function parseTradeDate(raw) {
   return '';
 }
 
+/**
+ * 與 parseTradeDate 相同，但若原始資料僅有年月（無日）則回傳 YYYY-MM，避免補假日期 -01
+ */
+function parseTradeDateDisplay(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+
+  // 已是 YYYY-MM-DD 或 YYYY-MM
+  let m = s.match(/^(\d{4})[-/](\d{1,2})(?:[-/](\d{1,2}))?$/);
+  if (m) {
+    const year = Number(m[1]);
+    const month = String(m[2]).padStart(2, '0');
+    return m[3] ? `${year}-${month}-${String(m[3]).padStart(2, '0')}` : `${year}-${month}`;
+  }
+
+  // 民國年 YYY/MM/DD or YYY/MM
+  m = s.match(/^(\d{2,3})[-/](\d{1,2})(?:[-/](\d{1,2}))?$/);
+  if (m) {
+    const year = Number(m[1]) + 1911;
+    const month = String(m[2]).padStart(2, '0');
+    return m[3] ? `${year}-${month}-${String(m[3]).padStart(2, '0')}` : `${year}-${month}`;
+  }
+
+  // 純數字民國年：YYYMMDD（7碼/6碼）或 YYYMM（5碼/4碼）
+  const digits = s.replace(/\D/g, '');
+  if (digits.length === 7 || digits.length === 6) {
+    const year = Number(digits.slice(0, digits.length - 4)) + 1911;
+    const month = digits.slice(-4, -2);
+    const day = digits.slice(-2);
+    if (Number(month) >= 1 && Number(month) <= 12) {
+      return `${year}-${month}-${day}`;
+    }
+  }
+  if (digits.length === 5 || digits.length === 4) {
+    const year = Number(digits.slice(0, digits.length - 2)) + 1911;
+    const month = digits.slice(-2);
+    if (Number(month) >= 1 && Number(month) <= 12) {
+      return `${year}-${month}`;
+    }
+  }
+
+  return parseTradeDate(raw);
+}
+
 function makeDedupKey(rec) {
   if (rec.dedupKey) return rec.dedupKey;
   return [
@@ -542,9 +586,17 @@ function normalizeRecord(row, fallbackCity, options = {}) {
     return null;
   }
 
-  const tradeDate = parseTradeDate(
-    pickField(row, ['tradeDate', '交易年月日', '交易年月(SDATE)', '交易年月', 'SDATE', 'sdate', 'rps07_yyymmddroc'])
-  );
+  const rawTradeDate = pickField(row, [
+    'tradeDate',
+    '交易年月日',
+    '交易年月(SDATE)',
+    '交易年月',
+    'SDATE',
+    'sdate',
+    'rps07_yyymmddroc',
+  ]);
+  const tradeDate = parseTradeDate(rawTradeDate);
+  const tradeDateDisplay = parseTradeDateDisplay(rawTradeDate);
   const address = String(
     pickField(row, [
       'address',
@@ -566,6 +618,7 @@ function normalizeRecord(row, fallbackCity, options = {}) {
     city,
     district,
     tradeDate,
+    tradeDateDisplay,
     buildingType,
     areaPing: round2(areaPing),
     totalPriceWan: round1(totalPriceWan),
@@ -622,10 +675,43 @@ function findBucket(value, buckets) {
 }
 
 /**
- * 共用核心統計函式：計算單一集合紀錄的 sampleCount、平均/中位數單價、P25–P75 區間與熱銷排行
+ * 計算紀錄集合中的實際最早與最晚成交日期
+ * - 若原始資料含日，格式為 YYYY-MM-DD
+ * - 若原始資料僅有年月，格式為 YYYY-MM
+ */
+function computeTradeDateRange(records) {
+  let oldestKey = '';
+  let oldestVal = null;
+  let latestKey = '';
+  let latestVal = null;
+
+  for (const rec of records) {
+    const display = String(rec?.tradeDateDisplay || rec?.tradeDate || '').trim();
+    if (!display) continue;
+    // 用於排序比較的鍵：若僅 YYYY-MM，補 -01 僅供比大小，不更動回傳顯示值
+    const compareKey = /^\d{4}-\d{2}$/.test(display) ? `${display}-01` : (rec?.tradeDate || display);
+    if (!oldestKey || compareKey < oldestKey) {
+      oldestKey = compareKey;
+      oldestVal = display;
+    }
+    if (!latestKey || compareKey > latestKey) {
+      latestKey = compareKey;
+      latestVal = display;
+    }
+  }
+
+  return {
+    oldestTradeDate: oldestVal,
+    latestTradeDate: latestVal,
+  };
+}
+
+/**
+ * 共用核心統計函式：計算單一集合紀錄的 sampleCount、起迄成交日、平均/中位數單價、P25–P75 區間與熱銷排行
  */
 function computeStatsBlock(records) {
   const count = records.length;
+  const { oldestTradeDate, latestTradeDate } = computeTradeDateRange(records);
 
   // 1. 各建物類型單價（平均 / 中位數 / P25–P75 常見區間）與占比
   const typeStats = new Map();
@@ -685,6 +771,8 @@ function computeStatsBlock(records) {
 
   return {
     sampleCount: count,
+    oldestTradeDate,
+    latestTradeDate,
     avgUnitPrice,
     medianUnitPrice,
     priceRangeP25P75,
@@ -789,6 +877,8 @@ function buildMarketSummary(merged, options = {}) {
     engine: ENGINE_LABEL,
     version: ENGINE_VERSION,
     windowMonths: months,
+    oldestTradeDate: national?.oldestTradeDate ?? null,
+    latestTradeDate: national?.latestTradeDate ?? null,
     note: `由 scripts/build-summary.js 依近 ${months} 個月去重實價登錄資料自動計算產生（含全台、縣市與雙北 41 區三層彙總）。`,
     national,
     cities: nextCities,
@@ -941,6 +1031,7 @@ module.exports = {
   NEW_TAIPEI_DISTRICTS,
   parseCsv,
   parseTradeDate,
+  parseTradeDateDisplay,
   normalizeBuildingType,
   normalizeCityName,
   detectCityFromAddress,
@@ -949,6 +1040,7 @@ module.exports = {
   normalizeRecord,
   deduplicateAndFilterWindow,
   isDualCityDistrictRecord,
+  computeTradeDateRange,
   computeStatsBlock,
   computeDistrictSummary,
   computeCitySummary,
