@@ -1,16 +1,23 @@
 #!/usr/bin/env node
 /**
- * cclin-market-engine — 實價登錄數據彙整腳本
+ * 房地產市調引擎 V1.0.2 — 多格式解析、滾動 6 個月去重累積與行情統計腳本
  *
- * 讀取 data/raw/ 內的內政部實價登錄 CSV 或 JSON 原始檔，
- * 篩選指定行政區後計算各建物類型參考單價與熱銷分布占比，
- * 輸出為供 GitHub Pages 靜態託管的 data/market-summary.json。
+ * 功能：
+ *   1. 同時相容 3 種官方格式：
+ *      - 內政部實價登錄季報 CSV（中文欄位，單位：m² / 元）
+ *      - 臺北市實價周報 CSV / data.taipei API（CASE_T / DISTRICT / FAREA / TPRICE / UPRICE，自動排除租賃）
+ *      - 新北市 OpenAPI CSV / JSON（district / rps01 / rps11 / rps15_area / rps21_amountsunitdollars）
+ *   2. 自動將 data/archive/（既有累積檔）與 data/raw/（新抓取或手動放入的檔案）合併去重，
+ *      依交易日期篩選「近 N 個月（預設 6 個月）」寫回 data/archive/*-rolling-6m.csv（UTF-8 BOM，Excel 直開不亂碼）。
+ *   3. 輸出完全相容 C.C.LIN CRM 的 data/market-summary.json，並額外提供仲介實戰欄位：
+ *      - medianUnitPrice：各建物類型中位數單價（萬/坪，防豪宅/親友件極端值拉歪）
+ *      - priceRangeP25P75：各建物類型常見成交單價區間（P25–P75，中間 50% 買家實際買到的價格帶）
  *
  * 使用方式：
- *   node scripts/build-summary.js
- *   node scripts/build-summary.js --districts 中山區,大安區 --city 台北市
- *   node scripts/build-summary.js --districts 板橋區 --city 新北市 --merge
  *   node scripts/build-summary.js --all
+ *   node scripts/build-summary.js --districts 中山區,大安區 --city 台北市
+ *   node scripts/build-summary.js --all --months 6
+ *   node scripts/build-summary.js --all --no-archive
  *
  * 無任何外部 npm 依賴，僅使用 Node.js 內建模組。
  */
@@ -22,8 +29,25 @@ const path = require('path');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DEFAULT_INPUT_DIR = path.join(ROOT_DIR, 'data', 'raw');
+const DEFAULT_ARCHIVE_DIR = path.join(ROOT_DIR, 'data', 'archive');
 const DEFAULT_OUTPUT_FILE = path.join(ROOT_DIR, 'data', 'market-summary.json');
 const SQM_TO_PING = 0.3025;
+const UTF8_BOM = '\uFEFF';
+const ENGINE_LABEL = '房地產市調引擎 V1.0.2';
+const ENGINE_VERSION = '1.0.2';
+
+const ARCHIVE_HEADERS = [
+  'dedupKey',
+  'city',
+  'district',
+  'tradeDate',
+  'buildingType',
+  'areaPing',
+  'totalPriceWan',
+  'unitPriceWan',
+  'floor',
+  'address',
+];
 
 const SIZE_BUCKETS = [
   { range: '15坪以下', min: 0, max: 15 },
@@ -40,7 +64,6 @@ const PRICE_BUCKETS = [
   { range: '3500萬以上', min: 3500, max: null },
 ];
 
-// 預設縣市對照（方便 --all 或未指定 --city 時自動識別雙北常見行政區）
 const TAIPEI_DISTRICTS = new Set([
   '中正區', '大同區', '中山區', '松山區', '大安區', '萬華區',
   '信義區', '士林區', '北投區', '內湖區', '南港區', '文山區',
@@ -57,11 +80,14 @@ const NEW_TAIPEI_DISTRICTS = new Set([
 function parseArgs(argv) {
   const args = {
     inputDir: DEFAULT_INPUT_DIR,
+    archiveDir: DEFAULT_ARCHIVE_DIR,
     outputFile: DEFAULT_OUTPUT_FILE,
     districts: ['中山區'],
     city: '台北市',
+    months: 6,
     all: false,
     merge: false,
+    writeArchive: true,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -78,13 +104,22 @@ function parseArgs(argv) {
     } else if (token === '--input' && argv[i + 1]) {
       args.inputDir = path.resolve(argv[i + 1]);
       i += 1;
+    } else if (token === '--archive' && argv[i + 1]) {
+      args.archiveDir = path.resolve(argv[i + 1]);
+      i += 1;
     } else if (token === '--output' && argv[i + 1]) {
       args.outputFile = path.resolve(argv[i + 1]);
+      i += 1;
+    } else if (token === '--months' && argv[i + 1]) {
+      const m = Number(argv[i + 1]);
+      if (Number.isFinite(m) && m > 0) args.months = Math.round(m);
       i += 1;
     } else if (token === '--all') {
       args.all = true;
     } else if (token === '--merge') {
       args.merge = true;
+    } else if (token === '--no-archive') {
+      args.writeArchive = false;
     } else if (token === '--help' || token === '-h') {
       printUsage();
       process.exit(0);
@@ -101,17 +136,20 @@ function printUsage() {
 
 選項:
   --districts <list>  指定行政區（逗號分隔），預設: 中山區
-  --city <name>       指定縣市名稱，預設: 台北市
-  --all               彙整原始檔中出現的所有行政區
+  --city <name>       指定預設縣市名稱，預設: 台北市
+  --months <n>        滾動累積與統計時間窗（月），預設: 6
+  --all               彙整所有出現的行政區
   --merge             與現有 market-summary.json 合併（保留其他行政區）
+  --no-archive        不寫回 data/archive/*-rolling-6m.csv
   --input <dir>       原始 CSV/JSON 資料夾，預設: data/raw
+  --archive <dir>     累積檔資料夾，預設: data/archive
   --output <file>     輸出 JSON 路徑，預設: data/market-summary.json
   -h, --help          顯示說明
 `);
 }
 
 /**
- * 簡易且符合 RFC 4180 的 CSV 解析器（支援雙引號欄位、換行、UTF-8 BOM）
+ * 符合 RFC 4180 的 CSV 解析器（支援雙引號欄位、換行、UTF-8 BOM）
  */
 function parseCsv(text) {
   const clean = text.replace(/^\uFEFF/, '');
@@ -169,11 +207,7 @@ function parseCsv(text) {
     if (cols.every((c) => !c || !c.trim())) continue;
 
     // 跳過內政部實價登錄 CSV 第二列英文欄位說明列
-    if (
-      r === 1 &&
-      cols[0] &&
-      cols[0].toLowerCase().includes('villages')
-    ) {
+    if (r === 1 && cols[0] && cols[0].toLowerCase().includes('villages')) {
       continue;
     }
 
@@ -189,10 +223,34 @@ function parseCsv(text) {
   return records;
 }
 
+function escapeCsvCell(val) {
+  const s = val === null || val === undefined ? '' : String(val);
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function toCsvText(records) {
+  const lines = [ARCHIVE_HEADERS.join(',')];
+  for (const rec of records) {
+    lines.push(ARCHIVE_HEADERS.map((h) => escapeCsvCell(rec[h] ?? '')).join(','));
+  }
+  return `${UTF8_BOM}${lines.join('\n')}\n`;
+}
+
 function toNumber(val) {
   if (val === null || val === undefined || val === '') return NaN;
   const num = Number(String(val).replace(/,/g, '').trim());
   return Number.isFinite(num) ? num : NaN;
+}
+
+function round1(num) {
+  return Math.round(num * 10) / 10;
+}
+
+function round2(num) {
+  return Math.round(num * 100) / 100;
 }
 
 function normalizeBuildingType(rawType) {
@@ -225,11 +283,68 @@ function pickField(row, keys) {
 }
 
 /**
+ * 將民國或西元日期統一轉成 YYYY-MM-DD（無法解析則回傳空字串）
+ * 支援例：1150915, 115/09, 115-09-15, 11509, 2026-09-15, 2026/09/15
+ */
+function parseTradeDate(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+
+  // 已是 YYYY-MM-DD
+  let m = s.match(/^(\d{4})[-/](\d{1,2})(?:[-/](\d{1,2}))?/);
+  if (m) {
+    const year = Number(m[1]);
+    const month = String(m[2]).padStart(2, '0');
+    const day = String(m[3] || '01').padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  }
+
+  // 民國年 YYY/MM/DD or YYY/MM
+  m = s.match(/^(\d{2,3})[-/](\d{1,2})(?:[-/](\d{1,2}))?/);
+  if (m) {
+    const year = Number(m[1]) + 1911;
+    const month = String(m[2]).padStart(2, '0');
+    const day = String(m[3] || '01').padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  }
+
+  // 純數字民國年：YYYMMDD（7碼）或 YYYMM（5碼）
+  const digits = s.replace(/\D/g, '');
+  if (digits.length === 7 || digits.length === 6) {
+    const year = Number(digits.slice(0, digits.length - 4)) + 1911;
+    const month = digits.slice(-4, -2);
+    const day = digits.slice(-2);
+    if (Number(month) >= 1 && Number(month) <= 12) {
+      return `${year}-${month}-${day}`;
+    }
+  }
+  if (digits.length === 5 || digits.length === 4) {
+    const year = Number(digits.slice(0, digits.length - 2)) + 1911;
+    const month = digits.slice(-2);
+    if (Number(month) >= 1 && Number(month) <= 12) {
+      return `${year}-${month}-01`;
+    }
+  }
+
+  return '';
+}
+
+function makeDedupKey(rec) {
+  if (rec.dedupKey) return rec.dedupKey;
+  return [
+    rec.city,
+    rec.district,
+    rec.tradeDate || '',
+    String(rec.address || '').replace(/\s+/g, ''),
+    String(rec.floor || '').replace(/\s+/g, ''),
+    round1(rec.areaPing),
+    round1(rec.totalPriceWan),
+  ].join('|');
+}
+
+/**
  * 將單筆實價登錄原始資料列轉成標準格式。
- * 同時相容 3 種官方格式：
- *   1. 內政部實價登錄季報 CSV（中文欄位，單位：m² / 元）
- *   2. 臺北市實價周報 CSV / data.taipei API（CASE_T / DISTRICT / FAREA / TPRICE / UPRICE，單位：坪 / 萬元）
- *   3. 新北市資料開放平臺 OpenAPI CSV / JSON（district / rps01 / rps11 / rps15_area / rps21_amountsunitdollars）
+ * 相容 4 種格式：archive CSV / 內政部季報 / 臺北市實價周報 / 新北市 OpenAPI
  */
 function normalizeRecord(row, fallbackCity) {
   const district = String(
@@ -237,7 +352,7 @@ function normalizeRecord(row, fallbackCity) {
   ).trim();
   if (!district) return null;
 
-  // 若有「成交案件類型」欄位（臺北市實價周報混有買賣／預售屋／租賃），排除租賃案件
+  // 排除臺北市實價周報裡的租賃案件
   const caseType = String(
     pickField(row, ['成交案件類型(CASE_T)', '成交案件類型', 'CASE_T', 'case_t'])
   ).trim();
@@ -245,7 +360,7 @@ function normalizeRecord(row, fallbackCity) {
     return null;
   }
 
-  // 若有「交易標的」欄位，僅納入包含房地或建物的住宅類交易（排除純土地/純車位）
+  // 排除純土地 / 純車位
   const tradeTarget = String(
     pickField(row, [
       '交易標的',
@@ -265,15 +380,15 @@ function normalizeRecord(row, fallbackCity) {
     pickField(row, ['建物型態', '建物型態(BUITYPE)', 'BUITYPE', 'buitype', 'rps11', 'buildingType', 'type'])
   );
 
-  // 面積（坪）：優先讀取已是「坪」的欄位（如臺北市周報 FAREA），否則將 m² 換算為坪
+  // 面積（坪）
   let areaPing = toNumber(
     pickField(row, [
+      'areaPing',
       '建物移轉總面積(坪)/租賃總面積(坪)(FAREA)',
       '建物移轉總面積(坪)',
       '建物坪數',
       'FAREA',
       'farea',
-      'areaPing',
       'size',
     ])
   );
@@ -286,15 +401,15 @@ function normalizeRecord(row, fallbackCity) {
     }
   }
 
-  // 總價（萬元）：優先讀取已是「萬元」的欄位（如臺北市周報 TPRICE），否則將元換算為萬元
+  // 總價（萬元）
   let totalPriceWan = toNumber(
     pickField(row, [
+      'totalPriceWan',
       '交易總價(萬元)/租賃總價(萬元)(TPRICE)',
       '交易總價(萬元)',
       '總價萬元',
       'TPRICE',
       'tprice',
-      'totalPriceWan',
       'price',
     ])
   );
@@ -307,15 +422,15 @@ function normalizeRecord(row, fallbackCity) {
     }
   }
 
-  // 單價（萬/坪）：優先讀取已是「萬元/坪」的欄位（如臺北市周報 UPRICE），否則換算或由總價/坪數反推
+  // 單價（萬/坪）
   let unitPriceWan = toNumber(
     pickField(row, [
+      'unitPriceWan',
       '交易單價(萬元/坪)/租賃單價(元/坪)(UPRICE)',
       '交易單價(萬元/坪)',
       '單價萬坪',
       'UPRICE',
       'uprice',
-      'unitPriceWan',
     ])
   );
   if (!Number.isFinite(unitPriceWan)) {
@@ -329,7 +444,6 @@ function normalizeRecord(row, fallbackCity) {
     }
   }
 
-  // 若單價異常缺失或為 0，用總價/坪數補算
   if ((!Number.isFinite(unitPriceWan) || unitPriceWan <= 0) && totalPriceWan > 0 && areaPing > 0) {
     unitPriceWan = totalPriceWan / areaPing;
   }
@@ -343,19 +457,73 @@ function normalizeRecord(row, fallbackCity) {
   }
 
   const city = String(pickField(row, ['縣市', 'city'])).trim() || inferCity(district, fallbackCity);
+  const tradeDate = parseTradeDate(
+    pickField(row, ['tradeDate', '交易年月日', '交易年月(SDATE)', '交易年月', 'SDATE', 'sdate', 'rps07_yyymmddroc'])
+  );
+  const address = String(
+    pickField(row, [
+      'address',
+      '土地區段位置建物區段門牌',
+      '土地區段位置或建物區門牌(LOCATION)',
+      '土地區段位置或建物區門牌',
+      'LOCATION',
+      'location',
+      'rps02',
+    ])
+  ).trim();
+  const floor = String(
+    pickField(row, ['floor', '移轉層次', '移轉層次(SBUILD)', 'SBUILD', 'sbuild', 'rps09'])
+  ).trim();
 
-  return {
+  const normalized = {
+    dedupKey: String(row.dedupKey || '').trim(),
     city,
     district,
+    tradeDate,
     buildingType,
-    areaPing,
-    totalPriceWan,
-    unitPriceWan,
+    areaPing: round2(areaPing),
+    totalPriceWan: round1(totalPriceWan),
+    unitPriceWan: round1(unitPriceWan),
+    floor,
+    address,
   };
+  normalized.dedupKey = makeDedupKey(normalized);
+  return normalized;
 }
 
-function round1(num) {
-  return Math.round(num * 10) / 10;
+function getCutoffDateIso(months, now = new Date()) {
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - months, now.getUTCDate()));
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * 合併並去重（同 key 以較完整或較新讀入者覆蓋），並保留近 N 個月資料
+ */
+function deduplicateAndFilterWindow(records, months, now = new Date()) {
+  const cutoffIso = getCutoffDateIso(months, now);
+  const byKey = new Map();
+
+  for (const rec of records) {
+    if (rec.tradeDate && rec.tradeDate < cutoffIso) continue;
+    byKey.set(rec.dedupKey, rec);
+  }
+
+  return Array.from(byKey.values()).sort((a, b) => {
+    const da = a.tradeDate || '';
+    const db = b.tradeDate || '';
+    if (da !== db) return db.localeCompare(da);
+    return a.district.localeCompare(b.district, 'zh-Hant');
+  });
+}
+
+function percentile(sortedNums, p) {
+  if (!sortedNums.length) return null;
+  if (sortedNums.length === 1) return sortedNums[0];
+  const idx = (sortedNums.length - 1) * p;
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  const weight = idx - lo;
+  return sortedNums[lo] * (1 - weight) + sortedNums[hi] * weight;
 }
 
 function findBucket(value, buckets) {
@@ -371,19 +539,29 @@ function computeDistrictSummary(district, records) {
   const count = records.length;
   const city = records[0]?.city || inferCity(district, '台北市');
 
-  // 1. 各建物類型平均單價（萬/坪）與數量
+  // 1. 各建物類型單價（平均 / 中位數 / P25–P75 常見區間）與占比
   const typeStats = new Map();
   for (const rec of records) {
-    const entry = typeStats.get(rec.buildingType) || { sumUnit: 0, count: 0 };
+    const entry = typeStats.get(rec.buildingType) || { units: [], sumUnit: 0, count: 0 };
+    entry.units.push(rec.unitPriceWan);
     entry.sumUnit += rec.unitPriceWan;
     entry.count += 1;
     typeStats.set(rec.buildingType, entry);
   }
 
   const avgUnitPrice = {};
+  const medianUnitPrice = {};
+  const priceRangeP25P75 = {};
   const popularTypes = [];
+
   for (const [name, stat] of typeStats.entries()) {
+    const sorted = stat.units.slice().sort((a, b) => a - b);
     avgUnitPrice[name] = round1(stat.sumUnit / stat.count);
+    medianUnitPrice[name] = round1(percentile(sorted, 0.5));
+    priceRangeP25P75[name] = {
+      p25: round1(percentile(sorted, 0.25)),
+      p75: round1(percentile(sorted, 0.75)),
+    };
     popularTypes.push({
       name,
       ratio: round1((stat.count / count) * 100),
@@ -422,25 +600,27 @@ function computeDistrictSummary(district, records) {
     district,
     sampleCount: count,
     avgUnitPrice,
+    medianUnitPrice,
+    priceRangeP25P75,
     popularTypes,
     popularSizeRanges,
     popularPriceRanges,
   };
 }
 
-function loadRawRecords(inputDir, fallbackCity) {
-  if (!fs.existsSync(inputDir)) {
+function loadRecordsFromDir(dir, fallbackCity) {
+  if (!fs.existsSync(dir)) {
     return { files: [], records: [] };
   }
 
   const files = fs
-    .readdirSync(inputDir)
+    .readdirSync(dir)
     .filter((f) => /\.(csv|json)$/i.test(f))
     .sort();
 
   const records = [];
   for (const file of files) {
-    const fullPath = path.join(inputDir, file);
+    const fullPath = path.join(dir, file);
     const content = fs.readFileSync(fullPath, 'utf8');
     let rawRows = [];
 
@@ -462,20 +642,70 @@ function loadRawRecords(inputDir, fallbackCity) {
   return { files, records };
 }
 
+function writeRollingArchives(archiveDir, records, months) {
+  fs.mkdirSync(archiveDir, { recursive: true });
+  const taipei = [];
+  const ntpc = [];
+  const other = [];
+
+  for (const rec of records) {
+    if (rec.city === '台北市' || rec.city === '臺北市') {
+      taipei.push(rec);
+    } else if (rec.city === '新北市') {
+      ntpc.push(rec);
+    } else {
+      other.push(rec);
+    }
+  }
+
+  const written = [];
+  if (taipei.length > 0) {
+    const file = path.join(archiveDir, `taipei-rolling-${months}m.csv`);
+    fs.writeFileSync(file, toCsvText(taipei), 'utf8');
+    written.push({ file, count: taipei.length });
+  }
+  if (ntpc.length > 0) {
+    const file = path.join(archiveDir, `ntpc-rolling-${months}m.csv`);
+    fs.writeFileSync(file, toCsvText(ntpc), 'utf8');
+    written.push({ file, count: ntpc.length });
+  }
+  if (other.length > 0) {
+    const file = path.join(archiveDir, `other-rolling-${months}m.csv`);
+    fs.writeFileSync(file, toCsvText(other), 'utf8');
+    written.push({ file, count: other.length });
+  }
+  return written;
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  const { files, records } = loadRawRecords(args.inputDir, args.city);
+  const archived = loadRecordsFromDir(args.archiveDir, args.city);
+  const raw = loadRecordsFromDir(args.inputDir, args.city);
 
-  if (files.length === 0) {
-    console.log(`[build-summary] 在 ${args.inputDir} 找不到任何 CSV 或 JSON 原始檔。`);
+  const totalFiles = archived.files.length + raw.files.length;
+  if (totalFiles === 0) {
+    console.log(`[build-summary] 在 ${args.archiveDir} 與 ${args.inputDir} 找不到任何 CSV 或 JSON 檔案。`);
     console.log('[build-summary] 未覆寫現有輸出檔案。請放入實價登錄檔案後再重新執行。');
     return;
+  }
+
+  // 先載入既有 archive，再用 raw 覆蓋/補充，最後去重並保留近 N 個月
+  const merged = deduplicateAndFilterWindow(
+    [...archived.records, ...raw.records],
+    args.months
+  );
+
+  if (args.writeArchive && merged.length > 0) {
+    const saved = writeRollingArchives(args.archiveDir, merged, args.months);
+    for (const item of saved) {
+      console.log(`[build-summary] 已更新累積檔：${item.file}（${item.count} 筆，近 ${args.months} 個月去重）`);
+    }
   }
 
   const targetSet = new Set(args.districts);
   const grouped = new Map();
 
-  for (const rec of records) {
+  for (const rec of merged) {
     if (!args.all && !targetSet.has(rec.district)) continue;
     const list = grouped.get(rec.district) || [];
     list.push(rec);
@@ -484,7 +714,7 @@ function main() {
 
   if (grouped.size === 0) {
     console.warn(
-      `[build-summary] 已讀取 ${files.length} 個檔案（有效筆數 ${records.length}），` +
+      `[build-summary] 已處理 ${totalFiles} 個檔案（近 ${args.months} 個月去重有效筆數 ${merged.length}），` +
       `但找不到符合行政區 [${args.all ? '全部' : args.districts.join(', ')}] 的資料。`
     );
     return;
@@ -507,20 +737,18 @@ function main() {
 
   const output = {
     updatedAt: new Date().toISOString().slice(0, 10),
-    engine: '房地產市調引擎 V1.1.0',
-    version: '1.1.0',
-    note: '由 scripts/build-summary.js 依雙北實價登錄原始檔自動計算產生。',
+    engine: ENGINE_LABEL,
+    version: ENGINE_VERSION,
+    windowMonths: args.months,
+    note: `由 scripts/build-summary.js 依近 ${args.months} 個月去重實價登錄資料自動計算產生。`,
     districts: nextDistricts,
   };
 
   fs.mkdirSync(path.dirname(args.outputFile), { recursive: true });
   fs.writeFileSync(args.outputFile, `${JSON.stringify(output, null, 2)}\n`, 'utf8');
 
-  console.log(`[build-summary] 完成！已處理 ${files.length} 個檔案。`);
-  for (const [district, list] of grouped.entries()) {
-    console.log(`  - ${district}: ${list.length} 筆有效成交紀錄`);
-  }
-  console.log(`[build-summary] 輸出檔案：${args.outputFile}`);
+  console.log(`[build-summary] 完成！${ENGINE_LABEL}（統計區間：近 ${args.months} 個月，去重後共 ${merged.length} 筆）`);
+  console.log(`[build-summary] 涵蓋行政區數：${grouped.size} 區 -> ${args.outputFile}`);
 }
 
 if (require.main === module) {
@@ -529,7 +757,10 @@ if (require.main === module) {
 
 module.exports = {
   parseCsv,
+  parseTradeDate,
   normalizeBuildingType,
   normalizeRecord,
+  deduplicateAndFilterWindow,
   computeDistrictSummary,
+  toCsvText,
 };

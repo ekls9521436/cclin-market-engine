@@ -1,6 +1,6 @@
-# 房地產市調引擎 V1.1.0 (`cclin-market-engine`)
+# 房地產市調引擎 V1.0.2 (`cclin-market-engine`)
 
-獨立的**雙北房市行情與配對算分引擎**，透過 **GitHub Actions** 自動抓取雙北官方實價登錄開放資料並重算，經由 **GitHub Pages** 提供靜態 JSON 行情摘要與純前端算分函式，供 `C.C.LIN CRM` 直接串接使用。
+獨立的實價登錄行情與配對算分引擎，透過 **GitHub Actions** 每週自動抓取官方資料、去重累積**近 6 個月** CSV，並經由 **GitHub Pages** 提供靜態 JSON 行情摘要與純前端算分函式，供 `C.C.LIN CRM` 直接串接使用。
 
 ## 專案結構
 
@@ -8,66 +8,59 @@
 cclin-market-engine/
 ├── .github/
 │   └── workflows/
-│       └── update-market.yml # 每週三自動抓取雙北資料＋手動上傳重算工作流
+│       └── update-market.yml      # 每週三自動抓取＋去重累積＋發布工作流
 ├── data/
-│   ├── raw/                  # 放置實價登錄原始 CSV / JSON（自動抓取與手動皆支援）
-│   └── market-summary.json   # 彙整後的靜態市場行情數據（V1.1.0）
+│   ├── raw/                       # 收件匣：API 暫存檔／手動上傳 CSV
+│   ├── archive/                   # 【自動累積】近 6 個月去重精簡 CSV（UTF-8 BOM，Excel 直開）
+│   │   ├── taipei-rolling-6m.csv
+│   │   └── ntpc-rolling-6m.csv
+│   └── market-summary.json        # 最終行情摘要（V1.0.2，含中位數與常見區間 P25–P75）
 ├── scripts/
-│   ├── fetch-raw.js          # 雙北實價登錄自動抓取腳本（零外部依賴）
-│   └── build-summary.js      # 多格式解析與統計腳本（零外部依賴）
+│   ├── fetch-raw.js               # 三源抓取腳本（1全國季報 / 2台北市API / 3新北市API）
+│   └── build-summary.js           # 多格式解析＋滾動 6 個月去重＋統計腳本
 ├── engine/
-│   └── scoring.js            # 純前端配對與市場接受度算分模組
+│   └── scoring.js                 # 純前端配對與市場接受度算分模組
 └── README.md
 ```
 
-## 雙北官方自動資料源
+## 三大官方資料源
 
-| 縣市 | 資料集 | 更新頻率 | 端點 |
-| :--- | :--- | :--- | :--- |
-| **台北市** | [臺北市實價周報](https://data.taipei/dataset/detail?id=a9a97996-3a55-46c8-9076-e5ebdefad6dc) | 每 7 日（週三上午） | `https://data.taipei/api/v1/dataset/2979c431-7a32-4067-9af2-e716cd825c4b?scope=resourceAquire` |
-| **新北市** | [不動產實價登錄資訊-買賣案件](https://data.ntpc.gov.tw/datasets/acce802d-58cc-4dff-9e7a-9ecc517f78be) | 每 10 日 | `https://data.ntpc.gov.tw/api/datasets/acce802d-58cc-4dff-9e7a-9ecc517f78be/csv` |
+| 編號 | 範圍 | 資料形態 | 更新頻率 | 說明 |
+| :---: | :--- | :--- | :--- | :--- |
+| **1** | **全國（內政部）** | 公開季報 CSV（**無 REST API**） | 每季／每 10 日 | `--source moi --season 115S3 --cities a,f`（按需抓取，避免拖慢日常排程） |
+| **2** | **台北市** | 官方 JSON API（臺北市實價周報） | 每 7 日（週三） | 預設自動抓取，自動排除租賃案件 |
+| **3** | **新北市** | 官方 OpenAPI CSV（買賣案件） | 每 10 日 | 預設自動抓取（涵蓋 29 區） |
 
-`scripts/build-summary.js` 同時相容三種官方格式：
-1. **內政部實價登錄季報 CSV**（中文欄位，單位：m² / 元）
-2. **臺北市實價周報 CSV / data.taipei API**（`CASE_T` / `DISTRICT` / `FAREA` / `TPRICE` / `UPRICE`，單位：坪 / 萬元，**自動排除租賃案件**）
-3. **新北市 OpenAPI CSV / JSON**（`district` / `rps01` / `rps11` / `rps15_area` / `rps21_amountsunitdollars`）
+## 仲介實戰強化（V1.0.2）
+
+- **滾動 6 個月自動累積（`data/archive/`）**：解決單週 API 輪播樣本太少、均價亂跳的問題，同時避免塞入多年舊資料拉低倉庫效能。存成 UTF-8 BOM CSV，想查明細直接用 Excel 打開不亂碼。
+- **保留所有 CRM 舊欄位相容，新增 2 個談價利器**：
+  - `medianUnitPrice`：各建物類型**中位數單價**（萬/坪，不受單筆豪宅或親友件拉偏）。
+  - `priceRangeP25P75`：各建物類型**常見成交單價區間**（中間 50% 買家實際買到的價格帶）。
+
+## 自動化更新（GitHub Actions）
+
+[`.github/workflows/update-market.yml`](.github/workflows/update-market.yml)：
+- **定時排程**：每週三台灣時間 `10:00`（`02:00 UTC`）自動執行 `fetch-raw.js → build-summary.js --all --months 6`。
+- **上傳即重算**：手動丟新 CSV 進 `data/raw/` 時立刻重算。
+- **手動觸發**：於 **Actions → Update Market Summary → Run workflow** 選擇 `source`（`both` / `taipei` / `ntpc` / `moi` / `all` / `skip`）。
+- 機器人會自動將更新後的 `data/archive/` 與 `data/market-summary.json` commit 回倉庫（附 `[skip ci]`，不會觸發無限迴圈）。
 
 ## 本機執行指令
 
 ```bash
-# 1. 自動抓取雙北最新資料（可選 --source taipei / ntpc / both）
+# 預設抓取雙北（台北市＋新北市）
 node scripts/fetch-raw.js --source both
 
-# 2. 重新統計輸出 data/market-summary.json
-node scripts/build-summary.js --all
+# 按需下載全國內政部季報（例：台北市 a、新北市 f）
+node scripts/fetch-raw.js --source moi --season 115S3 --cities a,f
+
+# 去重累積近 6 個月並重算 market-summary.json
+node scripts/build-summary.js --all --months 6
 ```
-
-## 自動化更新（GitHub Actions）
-
-[`.github/workflows/update-market.yml`](.github/workflows/update-market.yml) 提供三種觸發方式：
-
-- **定時排程**：每週三 `02:00 UTC`（台灣時間週三 `10:00`，臺北市周報約於 `09:04` 更新完畢）自動抓取雙北資料並重算發布。
-- **上傳即重算**：手動把新的 CSV 丟進 `data/raw/` 時，會立刻自動重算並更新 `data/market-summary.json`（不會重複觸發抓取或無限迴圈）。
-- **手動觸發**：可在 **Actions → Update Market Summary → Run workflow** 一鍵執行，並自訂 `source`（`both` / `taipei` / `ntpc` / `skip`）與 `args`（預設 `--all`）。
-
-> 提醒：機器人只會 commit 更新 `data/market-summary.json`（附帶 `[skip ci]`），不會覆蓋你手動上傳到 `data/raw/` 的歷史底稿檔。
 
 ## 在 `C.C.LIN CRM` 中串接
 
 - 行情 JSON：`https://ekls9521436.github.io/cclin-market-engine/data/market-summary.json`
 - 算分模組：`https://ekls9521436.github.io/cclin-market-engine/engine/scoring.js`
-
-```html
-<script src="https://ekls9521436.github.io/cclin-market-engine/engine/scoring.js"></script>
-<script>
-  const BASE_URL = 'https://ekls9521436.github.io/cclin-market-engine';
-
-  async function fetchLatestMarketSummary() {
-    const res = await fetch(`${BASE_URL}/data/market-summary.json?t=${Date.now()}`, {
-      cache: 'no-store',
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
-  }
-</script>
-```
+- V1.0.2 **完全向後相容**，CRM 端不用改即可直接運作。
