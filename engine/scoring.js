@@ -1,23 +1,34 @@
 /**
- * cclin-market-engine — 前端獨立配對與市場接受度算分模組
+ * 房地產市調引擎 V1.1.0 — 前端獨立配對與市場指標算分模組
  *
  * 純 JavaScript 實作，無任何外部套件或 API 依賴。
  * 同時支援瀏覽器全域變數（window.CCLinMarketEngine）與 Node.js CommonJS。
  *
- * 提供函式：
- *   - calcInternalMatchScore(property, demand) -> 0..100 整數
- *   - calcMarketFitScore(target, marketSummary) -> 0..100 整數
- *   - rankDemandsForProperty(property, demands) -> 依分數由高到低排序
- *   - rankPropertiesForDemand(demand, properties) -> 依分數由高到低排序
+ * 原有公開函式（100% 向下相容）：
+ *   - calcInternalMatchScore(property, demand, options?) -> 0..100 整數
+ *   - calcMarketFitScore(target, marketSummary) -> 0..100 整數（等同 calcMarketDemandScore）
+ *   - rankDemandsForProperty(property, demands, options?) -> 依分數由高到低排序
+ *   - rankPropertiesForDemand(demand, properties, options?) -> 依分數由高到低排序
+ *
+ * V1.1.0 新增三個職責分離之市場指標：
+ *   - calcMarketDemandScore(target, marketSummary) -> 市場熱度 %
+ *   - calcPriceCompetitivenessScore(target, benchmarkOrComparable) -> 價格競爭力 %
+ *   - calcComparableConfidenceScore(comparableResult) -> 可比成交可信度 %
  */
 
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory();
+    let topologyMod = null;
+    try {
+      topologyMod = require('./topology.js');
+    } catch (_) {
+      topologyMod = null;
+    }
+    module.exports = factory(topologyMod);
   } else {
-    root.CCLinMarketEngine = factory();
+    root.CCLinMarketEngine = factory(root.CCLinTopology || null);
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (Topology) {
   'use strict';
 
   const WEIGHTS = {
@@ -54,9 +65,31 @@
   }
 
   /**
-   * 維度 1：距離（行政區 / 路段關鍵字）
+   * 維度 1：距離（兩階段：優先拓撲 Z1–Z4/里/路段＋有座標時直線距離；否則退回行政區/關鍵字）
    */
-  function scoreLocation(property, demand) {
+  function scoreLocation(property, demand, topology) {
+    const pHasGeo = Boolean(
+      property.zoneId || property.z || property.liName || property.li ||
+      (property.latitude != null && property.longitude != null)
+    );
+    const dHasGeo = Boolean(
+      demand.zoneId || demand.z || demand.liName || demand.li ||
+      (demand.latitude != null && demand.longitude != null)
+    );
+
+    if (Topology && (pHasGeo && dHasGeo || (topology && (property.address || property.road) && (demand.address || demand.road)))) {
+      const geoA = pHasGeo
+        ? property
+        : Topology.locateAddress(property.address || `${property.district || ''}${property.road || ''}`, topology);
+      const geoB = dHasGeo
+        ? demand
+        : Topology.locateAddress(demand.address || `${demand.district || ''}${demand.road || ''}`, topology);
+      const rel = Topology.calcTopologyRelation(geoA, geoB, topology);
+      if (rel && rel.relation !== 'unknown') {
+        return rel.score;
+      }
+    }
+
     const pDistrict = normalizeText(property.district);
     const pText = normalizeText([property.district, property.road, property.address, property.community].join(' '));
 
@@ -216,11 +249,12 @@
   /**
    * 核心函式 1：計算單組「物件 × 客需」的內部配對分數（0–100 整數）
    */
-  function calcInternalMatchScore(property, demand) {
+  function calcInternalMatchScore(property, demand, options) {
     if (!property || !demand) return 0;
+    const topology = options?.topology || null;
 
     const dimensions = [
-      { key: 'location', score: scoreLocation(property, demand), weight: WEIGHTS.location },
+      { key: 'location', score: scoreLocation(property, demand, topology), weight: WEIGHTS.location },
       { key: 'budget', score: scoreBudget(property, demand), weight: WEIGHTS.budget },
       { key: 'rooms', score: scoreRooms(property, demand), weight: WEIGHTS.rooms },
       { key: 'size', score: scoreSize(property, demand), weight: WEIGHTS.size },
@@ -389,14 +423,86 @@
   }
 
   /**
+   * V1.1.0 指標 1：市場熱度（Market Demand %）
+   * 回答：這種產品（建物類型 / 坪數帶 / 總價帶）在該區域內有多少市場需求？
+   */
+  function calcMarketDemandScore(target, marketSummary) {
+    return calcMarketFitScore(target, marketSummary);
+  }
+
+  /**
+   * V1.1.0 指標 2：價格競爭力（Price Competitiveness %）
+   * 回答：目前開價相對於可比成交（中位數 / P25–P75）是否有競爭力？
+   *
+   * @param {Object} target 物件（含 unitPriceWan 或 price + size）
+   * @param {Object} benchmark 可比成交結果（CCLinComparable.findComparables 回傳）或 { medianUnitPrice, p25UnitPrice, p75UnitPrice }
+   */
+  function calcPriceCompetitivenessScore(target, benchmark) {
+    if (!target || !benchmark) return null;
+
+    let askUnit = toNum(target.unitPriceWan ?? target.unitPrice ?? target.u);
+    if (askUnit === null || askUnit <= 0) {
+      const price = toNum(target.price ?? target.totalPrice ?? target.totalPriceWan ?? target.p);
+      const size = toNum(target.size ?? target.area ?? target.ping ?? target.areaPing ?? target.s);
+      if (price !== null && size !== null && size > 0) {
+        askUnit = price / size;
+      }
+    }
+    if (askUnit === null || askUnit <= 0) return null;
+
+    const median = toNum(benchmark.medianUnitPrice ?? benchmark.median);
+    const p25 = toNum(benchmark.p25UnitPrice ?? benchmark.p25);
+    const p75 = toNum(benchmark.p75UnitPrice ?? benchmark.p75);
+
+    if (median === null || median <= 0) return null;
+
+    // 低於 P25 -> 92~100（極具競爭力）
+    if (p25 !== null && askUnit <= p25) {
+      const discount = Math.min(0.2, (p25 - askUnit) / p25);
+      return clampScore(90 + discount * 50);
+    }
+    // 介於 P25 與中位數 -> 72~90（有競爭力）
+    if (p25 !== null && askUnit <= median && median > p25) {
+      const ratio = (median - askUnit) / (median - p25);
+      return clampScore(72 + ratio * 18);
+    }
+    // 介於中位數與 P75 -> 50~72（合理開價）
+    if (p75 !== null && askUnit <= p75 && p75 > median) {
+      const ratio = (p75 - askUnit) / (p75 - median);
+      return clampScore(50 + ratio * 22);
+    }
+
+    // 相對中位數偏離百分比線性換算
+    const diffRatio = (askUnit - median) / median;
+    if (diffRatio <= 0) return clampScore(75 + Math.min(0.25, -diffRatio) * 100);
+    if (diffRatio <= 0.1) return clampScore(70 - diffRatio * 200);
+    if (diffRatio <= 0.25) return clampScore(50 - (diffRatio - 0.1) * 160);
+    return clampScore(Math.max(5, 26 - (diffRatio - 0.25) * 60));
+  }
+
+  /**
+   * V1.1.0 指標 3：可比成交可信度（Comparable Confidence %）
+   * 回答：找到的成交案例有多少真正可比？
+   */
+  function calcComparableConfidenceScore(comparableResult) {
+    if (!comparableResult) return 0;
+    if (Number.isFinite(Number(comparableResult.confidenceScore))) {
+      return clampScore(Number(comparableResult.confidenceScore));
+    }
+    const n = Number(comparableResult.sampleCount || 0);
+    if (n <= 0) return 0;
+    return clampScore(Math.min(100, (Math.log2(n + 1) / Math.log2(16)) * 100));
+  }
+
+  /**
    * 雙向排序 1：指定物件 → 將所有客需依配對分數由高到低排序
    */
-  function rankDemandsForProperty(property, demands) {
+  function rankDemandsForProperty(property, demands, options) {
     if (!property || !Array.isArray(demands)) return [];
     return demands
       .map((demand) => ({
         demand,
-        score: calcInternalMatchScore(property, demand),
+        score: calcInternalMatchScore(property, demand, options),
       }))
       .sort((a, b) => b.score - a.score);
   }
@@ -404,12 +510,12 @@
   /**
    * 雙向排序 2：指定客需 → 將所有物件依配對分數由高到低排序
    */
-  function rankPropertiesForDemand(demand, properties) {
+  function rankPropertiesForDemand(demand, properties, options) {
     if (!demand || !Array.isArray(properties)) return [];
     return properties
       .map((property) => ({
         property,
-        score: calcInternalMatchScore(property, demand),
+        score: calcInternalMatchScore(property, demand, options),
       }))
       .sort((a, b) => b.score - a.score);
   }
@@ -417,6 +523,9 @@
   return {
     calcInternalMatchScore,
     calcMarketFitScore,
+    calcMarketDemandScore,
+    calcPriceCompetitivenessScore,
+    calcComparableConfidenceScore,
     rankDemandsForProperty,
     rankPropertiesForDemand,
   };

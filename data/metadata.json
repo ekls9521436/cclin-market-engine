@@ -1,0 +1,63 @@
+{
+  "schemaVersion": "1.1.0",
+  "engine": "房地產市調引擎 V1.1.0",
+  "updatedAt": null,
+  "lastBuildStatus": "initialized",
+  "marketScope": {
+    "taipei": "detailed",
+    "newTaipei": "detailed",
+    "otherCities": "district"
+  },
+  "geoPrecision": {
+    "detailed": ["city", "district", "li", "zone", "road", "address", "coordinate"],
+    "district": ["city", "district"]
+  },
+  "sources": {
+    "moi_transaction": {
+      "name": "內政部實價登錄買賣季報",
+      "role": "primary",
+      "last_checked_at": null,
+      "last_success_at": null,
+      "source_updated_at": null,
+      "record_count": 0,
+      "checksum": null,
+      "status": "pending",
+      "error_message": null
+    },
+    "taipei_weekly": {
+      "name": "臺北市實價周報 API",
+      "role": "supplement",
+      "last_checked_at": null,
+      "last_success_at": null,
+      "source_updated_at": null,
+      "record_count": 0,
+      "checksum": null,
+      "status": "pending",
+      "error_message": null
+    },
+    "ntpc_validation": {
+      "name": "新北市實價登錄 OpenAPI（交叉驗證）",
+      "role": "validation",
+      "last_checked_at": null,
+      "last_success_at": null,
+      "source_updated_at": null,
+      "record_count": 0,
+      "checksum": null,
+      "status": "pending",
+      "error_message": null
+    }
+  },
+  "lastBuildDiff": {
+    "totalRecords": 0,
+    "added": 0,
+    "updated": 0,
+    "removed": 0,
+    "rejectedAnomalyCount": 0
+  },
+  "validation": {
+    "status": "pending",
+    "warnings": [],
+    "errors": [],
+    "checkedAt": null
+  }
+}

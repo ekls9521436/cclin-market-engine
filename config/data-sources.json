@@ -1,0 +1,107 @@
+{
+  "schemaVersion": "1.1.0",
+  "marketScope": {
+    "taipei": "detailed",
+    "newTaipei": "detailed",
+    "otherCities": "district"
+  },
+  "geoPrecision": {
+    "detailed": ["city", "district", "li", "zone", "road", "address", "coordinate"],
+    "district": ["city", "district"]
+  },
+  "sources": [
+    {
+      "id": "moi_transaction",
+      "name": "內政部實價登錄買賣季報",
+      "role": "primary",
+      "method": "batch",
+      "format": "csv",
+      "frequency": "daily_check",
+      "enabled": true,
+      "required": true,
+      "baseUrl": "https://plvr.land.moi.gov.tw/DownloadSeason",
+      "defaultCities": ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "m", "n", "o", "p", "q", "t", "u", "v", "w", "x", "z"],
+      "note": "唯一全台買賣主資料源（每月 1、11、21 日發布，季報批次下載）"
+    },
+    {
+      "id": "taipei_weekly",
+      "name": "臺北市實價周報 API",
+      "role": "supplement",
+      "method": "api",
+      "format": "json",
+      "frequency": "daily_check",
+      "enabled": true,
+      "required": false,
+      "url": "https://data.taipei/api/v1/dataset/2979c431-7a32-4067-9af2-e716cd825c4b?scope=resourceAquire",
+      "note": "補充台北市最新一期成交（每週三更新，自動排除租賃案件，與主庫依 dedupKey 去重）"
+    },
+    {
+      "id": "ntpc_validation",
+      "name": "新北市實價登錄 OpenAPI（交叉驗證）",
+      "role": "validation",
+      "method": "api",
+      "format": "csv",
+      "frequency": "every_10_days",
+      "enabled": true,
+      "required": false,
+      "url": "https://data.ntpc.gov.tw/api/datasets/acce802d-58cc-4dff-9e7a-9ecc517f78be/csv",
+      "note": "僅供資料品質交叉驗證與筆數比對，不直接併入主庫以避免重複計算"
+    },
+    {
+      "id": "moi_presale",
+      "name": "內政部預售屋實價",
+      "role": "primary",
+      "method": "batch",
+      "format": "csv",
+      "frequency": "daily_check",
+      "enabled": false,
+      "required": false,
+      "note": "第二階段預留：預售屋交易行情"
+    },
+    {
+      "id": "moi_rental",
+      "name": "內政部租賃實價",
+      "role": "primary",
+      "method": "batch",
+      "format": "csv",
+      "frequency": "daily_check",
+      "enabled": false,
+      "required": false,
+      "note": "第二階段預留：租金行情"
+    },
+    {
+      "id": "taipei_address",
+      "name": "台北市門牌位置數值資料",
+      "role": "geo",
+      "method": "download",
+      "format": "csv",
+      "frequency": "monthly",
+      "enabled": false,
+      "required": false,
+      "note": "下一輪接入：檔案約 119 MB，需於 Actions 暫存區處理，不可整檔 commit 進 Git"
+    },
+    {
+      "id": "ntpc_address",
+      "name": "新北市門牌位置數值資料",
+      "role": "geo",
+      "method": "api",
+      "format": "json",
+      "frequency": "monthly",
+      "enabled": false,
+      "required": false,
+      "note": "下一輪接入：約 200 萬筆，需於 Actions 暫存區建立精簡索引"
+    },
+    {
+      "id": "zhongshan_topology",
+      "name": "中山區 B01-1 道路拓撲底圖",
+      "role": "topology",
+      "method": "manual",
+      "format": "json",
+      "frequency": "manual",
+      "enabled": true,
+      "required": false,
+      "path": "data/topology/zhongshan-b01.json",
+      "note": "人工維護版本，不自動覆寫"
+    }
+  ]
+}

@@ -31,12 +31,34 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const DEFAULT_INPUT_DIR = path.join(ROOT_DIR, 'data', 'raw');
 const DEFAULT_ARCHIVE_DIR = path.join(ROOT_DIR, 'data', 'archive');
 const DEFAULT_COMPS_DIR = path.join(ROOT_DIR, 'data', 'comps');
+const DEFAULT_MODULES_DIR = path.join(ROOT_DIR, 'data', 'modules');
+const DEFAULT_TOPOLOGY_FILE = path.join(ROOT_DIR, 'data', 'topology', 'zhongshan-b01.json');
 const DEFAULT_OUTPUT_FILE = path.join(ROOT_DIR, 'data', 'market-summary.json');
 const SQM_TO_PING = 0.3025;
 const UTF8_BOM = '\uFEFF';
-const ENGINE_LABEL = '房地產市調引擎 V1.0.5';
-const ENGINE_VERSION = '1.0.5';
+const ENGINE_LABEL = '房地產市調引擎 V1.1.0';
+const ENGINE_VERSION = '1.1.0';
 const MAX_COMPS_PER_DISTRICT = 800;
+const MIN_REASONABLE_UNIT_PRICE = 5;   // 萬/坪，過濾明顯異常低價
+const MAX_REASONABLE_UNIT_PRICE = 400; // 萬/坪，過濾明顯異常高價
+
+const MARKET_SCOPE = {
+  taipei: 'detailed',
+  newTaipei: 'detailed',
+  otherCities: 'district',
+};
+
+const GEO_PRECISION = {
+  detailed: ['city', 'district', 'li', 'zone', 'road', 'address', 'coordinate'],
+  district: ['city', 'district'],
+};
+
+let Topology = null;
+try {
+  Topology = require(path.join(ROOT_DIR, 'engine', 'topology.js'));
+} catch (_) {
+  Topology = null;
+}
 
 const AGE_BANDS = [
   { key: '0-15年', min: 0, max: 15 },
@@ -45,6 +67,18 @@ const AGE_BANDS = [
 ];
 
 const SPECIAL_NOTE_REGEX = /親友|員工|二親等|關係人|共有人|特殊關係|急售|急買|毛胚|增建|含裝潢|裝潢|法拍|瑕疵|未登記|頂樓加蓋|陽台外推|夾層|債權|抵償|借名|合建|解除契約|地上權/;
+
+const SPECIAL_TAG_RULES = [
+  { tag: '親友關係', regex: /親友|員工|二親等|關係人|共有人|特殊關係/ },
+  { tag: '法拍', regex: /法拍/ },
+  { tag: '裝潢', regex: /含裝潢|裝潢/ },
+  { tag: '增建', regex: /增建|頂樓加蓋|陽台外推|夾層|未登記/ },
+  { tag: '毛胚', regex: /毛胚/ },
+  { tag: '急售', regex: /急售|急買/ },
+  { tag: '合建', regex: /合建/ },
+  { tag: '瑕疵', regex: /瑕疵/ },
+  { tag: '其他特殊', regex: /債權|抵償|借名|解除契約|地上權/ },
+];
 
 const TAIWAN_CITIES = [
   '台北市', '新北市', '基隆市', '桃園市', '新竹市', '新竹縣',
@@ -102,6 +136,13 @@ const ARCHIVE_HEADERS = [
   'parkingPriceWan',
   'parkingAreaPing',
   'isSpecial',
+  'source',
+  'rawId',
+  'specialTags',
+  'zoneId',
+  'liName',
+  'topologyVersion',
+  'ambiguous',
 ];
 
 const SIZE_BUCKETS = [
@@ -137,6 +178,7 @@ function parseArgs(argv) {
     inputDir: DEFAULT_INPUT_DIR,
     archiveDir: DEFAULT_ARCHIVE_DIR,
     compsDir: DEFAULT_COMPS_DIR,
+    modulesDir: DEFAULT_MODULES_DIR,
     outputFile: DEFAULT_OUTPUT_FILE,
     districts: ['中山區'],
     city: '台北市',
@@ -145,6 +187,7 @@ function parseArgs(argv) {
     merge: false,
     writeArchive: true,
     writeComps: true,
+    writeModules: true,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -167,6 +210,9 @@ function parseArgs(argv) {
     } else if (token === '--comps' && argv[i + 1]) {
       args.compsDir = path.resolve(argv[i + 1]);
       i += 1;
+    } else if (token === '--modules' && argv[i + 1]) {
+      args.modulesDir = path.resolve(argv[i + 1]);
+      i += 1;
     } else if (token === '--output' && argv[i + 1]) {
       args.outputFile = path.resolve(argv[i + 1]);
       i += 1;
@@ -182,6 +228,8 @@ function parseArgs(argv) {
       args.writeArchive = false;
     } else if (token === '--no-comps') {
       args.writeComps = false;
+    } else if (token === '--no-modules') {
+      args.writeModules = false;
     } else if (token === '--help' || token === '-h') {
       printUsage();
       process.exit(0);
@@ -639,6 +687,42 @@ function hasSpecialNote(note, rawFlag) {
   return SPECIAL_NOTE_REGEX.test(String(note || '')) ? 1 : 0;
 }
 
+function classifySpecialTags(note, rawTags) {
+  if (rawTags && String(rawTags).trim()) {
+    return String(rawTags)
+      .split(/[|,，、]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  const text = String(note || '');
+  if (!text) return [];
+  const tags = [];
+  for (const rule of SPECIAL_TAG_RULES) {
+    if (rule.regex.test(text)) tags.push(rule.tag);
+  }
+  return tags;
+}
+
+function inferSourceFromFileName(fileName) {
+  const base = path.basename(String(fileName || '')).toLowerCase();
+  if (!base) return 'manual';
+  if (base.includes('rolling')) return 'archive';
+  if (base.includes('taipei-weekly') || base.includes('rpweekdata')) return 'taipei_api';
+  if (base.includes('ntpc-sales')) return 'ntpc_openapi';
+  if (/_lvr_land/i.test(base) || /^moi-\d+s\d+/i.test(base)) return 'moi_csv';
+  return 'manual';
+}
+
+function loadTopologyIfExists(filePath = DEFAULT_TOPOLOGY_FILE) {
+  if (!Topology || !filePath || !fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (err) {
+    console.warn(`[build-summary] 讀取拓撲底圖失敗（將略過定位）：${err.message}`);
+    return null;
+  }
+}
+
 function findAgeBand(age) {
   if (age === null || age === undefined || !Number.isFinite(age) || age < 0 || age > 120) {
     return null;
@@ -860,8 +944,41 @@ function normalizeRecord(row, fallbackCity, options = {}) {
     parkingAreaPing,
   });
 
+  // 異常單價檢查（避免極端錯誤資料進入估價與統計）
+  if (
+    !options.skipAnomalyCheck &&
+    (effectiveUnitPrice < MIN_REASONABLE_UNIT_PRICE || effectiveUnitPrice > MAX_REASONABLE_UNIT_PRICE)
+  ) {
+    if (options.qualityStats) {
+      options.qualityStats.rejectedAnomalyCount = (options.qualityStats.rejectedAnomalyCount || 0) + 1;
+    }
+    return null;
+  }
+
   const note = String(pickField(row, ['備註', '備註(RMNOTE)', 'RMNOTE', 'rmnote', 'rps26'])).trim();
-  const isSpecial = hasSpecialNote(note, row.isSpecial);
+  const specialTagsArr = classifySpecialTags(note, row.specialTags);
+  const isSpecial = specialTagsArr.length > 0 ? 1 : hasSpecialNote(note, row.isSpecial);
+
+  const source = String(row.source || '').trim() || inferSourceFromFileName(options.sourceFileName);
+  const rawId = String(
+    pickField(row, ['rawId', '編號', 'rps27', '_id', 'serialNumber', '移轉編號', 'rps32'])
+  ).trim();
+
+  // V1.1.0：若有拓撲底圖且為目標行政區，自動定位 Z1–Z4 與里別
+  let zoneId = String(row.zoneId || '').trim();
+  let liName = String(row.liName || '').trim();
+  let topologyVersion = String(row.topologyVersion || '').trim();
+  let ambiguous = String(row.ambiguous ?? '').trim() === '1' ? 1 : 0;
+
+  if (!zoneId && Topology && options.topology && city === options.topology.city && district === options.topology.district) {
+    const geo = Topology.locateAddress(address || `${city}${district}${road}`, options.topology);
+    if (geo && geo.zoneId) {
+      zoneId = geo.zoneId;
+      liName = geo.liName || '';
+      topologyVersion = geo.topologyVersion || options.topology.topologyVersion || '';
+      ambiguous = geo.ambiguous ? 1 : 0;
+    }
+  }
 
   const normalized = {
     dedupKey: String(row.dedupKey || '').trim(),
@@ -885,6 +1002,13 @@ function normalizeRecord(row, fallbackCity, options = {}) {
     parkingPriceWan: parkingPriceWan > 0 ? round1(parkingPriceWan) : 0,
     parkingAreaPing: parkingAreaPing > 0 ? round2(parkingAreaPing) : 0,
     isSpecial,
+    source,
+    rawId,
+    specialTags: specialTagsArr.join('|'),
+    zoneId,
+    liName,
+    topologyVersion,
+    ambiguous,
   };
   normalized.dedupKey = makeDedupKey(normalized);
   return normalized;
@@ -1141,7 +1265,51 @@ function toCompactCompItem(rec) {
     pkp: rec.parkingPriceWan > 0 ? round1(rec.parkingPriceWan) : 0,
     pks: rec.parkingAreaPing > 0 ? round2(rec.parkingAreaPing) : 0,
     sp: rec.isSpecial ? 1 : 0,
+    ...(rec.zoneId ? { z: rec.zoneId } : {}),
+    ...(rec.liName ? { li: rec.liName } : {}),
+    ...(rec.ambiguous ? { amb: 1 } : {}),
+    ...(rec.specialTags ? { spt: String(rec.specialTags).split('|').filter(Boolean) } : {}),
   };
+}
+
+function compareByTradeDateDesc(a, b) {
+  const da = String(a.tradeDateDisplay || a.tradeDate || '');
+  const db = String(b.tradeDateDisplay || b.tradeDate || '');
+  const ka = /^\d{4}-\d{2}$/.test(da) ? `${da}-01` : (a.tradeDate || da);
+  const kb = /^\d{4}-\d{2}$/.test(db) ? `${db}-01` : (b.tradeDate || db);
+  if (ka !== kb) return kb.localeCompare(ka);
+  return b.totalPriceWan - a.totalPriceWan;
+}
+
+/**
+ * 依產品類型平衡保留名額（避免高交易量的電梯大樓把公寓/華廈/透天厝擠出 800 筆上限）
+ */
+function selectBalancedComps(sorted, maxPerDistrict, minPerType = 40) {
+  if (sorted.length <= maxPerDistrict) return sorted;
+
+  const byType = new Map();
+  for (const rec of sorted) {
+    const t = rec.buildingType || '其他';
+    const arr = byType.get(t) || [];
+    arr.push(rec);
+    byType.set(t, arr);
+  }
+
+  const picked = new Set();
+  // 第一輪：每個建物類型保底最新 minPerType 筆
+  for (const arr of byType.values()) {
+    for (let i = 0; i < Math.min(arr.length, minPerType); i += 1) {
+      picked.add(arr[i]);
+    }
+  }
+
+  // 第二輪：剩餘名額依成交日期由新到舊補滿
+  for (const rec of sorted) {
+    if (picked.size >= maxPerDistrict) break;
+    picked.add(rec);
+  }
+
+  return Array.from(picked).sort(compareByTradeDateDesc).slice(0, maxPerDistrict);
 }
 
 /**
@@ -1165,17 +1333,8 @@ function buildDistrictComps(merged, options = {}) {
   const indexDistricts = {};
 
   for (const [district, list] of groups.entries()) {
-    // 依成交日 d 由新到舊排序，最多保留最新 maxPerDistrict 筆
-    const sorted = list.slice().sort((a, b) => {
-      const da = String(a.tradeDateDisplay || a.tradeDate || '');
-      const db = String(b.tradeDateDisplay || b.tradeDate || '');
-      const ka = /^\d{4}-\d{2}$/.test(da) ? `${da}-01` : (a.tradeDate || da);
-      const kb = /^\d{4}-\d{2}$/.test(db) ? `${db}-01` : (b.tradeDate || db);
-      if (ka !== kb) return kb.localeCompare(ka);
-      return b.totalPriceWan - a.totalPriceWan;
-    });
-
-    const sliced = sorted.slice(0, maxPerDistrict);
+    const sorted = list.slice().sort(compareByTradeDateDesc);
+    const sliced = selectBalancedComps(sorted, maxPerDistrict);
     const { oldestTradeDate, latestTradeDate } = computeTradeDateRange(sliced);
     const city = normalizeCityName(sliced[0]?.city) || inferCity(district, '台北市');
     const items = sliced.map(toCompactCompItem);
@@ -1281,14 +1440,52 @@ function buildMarketSummary(merged, options = {}) {
     ...(compsIndex?.districts || {}),
   };
 
+  const sourceCounts = {};
+  const specialCountsByTag = {};
+  let topologyTaggedCount = 0;
+  let ambiguousCount = 0;
+
+  for (const rec of merged) {
+    const src = rec.source || 'manual';
+    sourceCounts[src] = (sourceCounts[src] || 0) + 1;
+    if (rec.zoneId) topologyTaggedCount += 1;
+    if (rec.ambiguous) ambiguousCount += 1;
+    if (rec.specialTags) {
+      for (const tag of String(rec.specialTags).split('|').filter(Boolean)) {
+        specialCountsByTag[tag] = (specialCountsByTag[tag] || 0) + 1;
+      }
+    }
+  }
+
+  const quality = {
+    topologyVersion: options.topologyVersion || null,
+    topologyTaggedCount,
+    ambiguousCount,
+    rejectedAnomalyCount: options.qualityStats?.rejectedAnomalyCount || 0,
+    sources: sourceCounts,
+    specialCountsByTag,
+  };
+
+  // 為各縣市與雙北行政區附上顯式精度標記
+  for (const [cityName, cityObj] of Object.entries(nextCities)) {
+    const isDetailed = cityName === '台北市' || cityName === '新北市';
+    cityObj.geoPrecision = isDetailed ? 'detailed' : 'district';
+  }
+  for (const distObj of Object.values(nextDistricts)) {
+    distObj.geoPrecision = 'detailed';
+  }
+
   return {
     updatedAt,
     engine: ENGINE_LABEL,
     version: ENGINE_VERSION,
     windowMonths: months,
+    marketScope: MARKET_SCOPE,
+    geoPrecision: GEO_PRECISION,
     oldestTradeDate: national?.oldestTradeDate ?? null,
     latestTradeDate: national?.latestTradeDate ?? null,
-    note: `由 scripts/build-summary.js 依近 ${months} 個月去重實價登錄資料自動計算產生（含全台、縣市、雙北 41 區、屋齡帶切片與精簡可比成交索引）。`,
+    note: `由 scripts/build-summary.js 依近 ${months} 個月去重實價登錄資料自動計算產生（含全台、縣市、雙北 41 區、屋齡帶切片、拓撲定位與精簡可比成交索引）。`,
+    quality,
     compsIndex: {
       baseUrl: compsIndex?.baseUrl || existingCompsIndex?.baseUrl || 'data/comps/',
       districts: mergedCompsDistricts,
@@ -1303,7 +1500,95 @@ function buildMarketSummary(merged, options = {}) {
   };
 }
 
-function loadRecordsFromDir(dir, fallbackCity) {
+function writeJsonAtomic(filePath, obj, pretty = true) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp`;
+  const content = pretty ? `${JSON.stringify(obj, null, 2)}\n` : JSON.stringify(obj);
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+/**
+ * 拆分輸出獨立資料模組至 data/modules/（按頻率各自更新，不影響既有 market-summary.json）
+ */
+function writeModularOutputs(modulesDir, output, topology) {
+  fs.mkdirSync(modulesDir, { recursive: true });
+
+  // 1. transactions.json：買賣主層（預留預售與租賃介面）
+  writeJsonAtomic(path.join(modulesDir, 'transactions.json'), {
+    schemaVersion: ENGINE_VERSION,
+    updatedAt: output.updatedAt,
+    windowMonths: output.windowMonths,
+    oldestTradeDate: output.oldestTradeDate,
+    latestTradeDate: output.latestTradeDate,
+    primarySource: 'moi_transaction',
+    marketScope: MARKET_SCOPE,
+    quality: output.quality,
+    sales: {
+      national: output.national,
+      cities: output.cities,
+      districts: output.districts,
+    },
+    presale: null,
+    rental: null,
+  }, false);
+
+  // 2. geo-index.json：雙北精細精度與中山 B01 拓撲索引，外縣市僅維持行政區層級
+  const detailedCities = ['台北市', '新北市'];
+  const districtCities = Object.keys(output.cities || {}).filter((c) => !detailedCities.includes(c));
+  writeJsonAtomic(path.join(modulesDir, 'geo-index.json'), {
+    schemaVersion: ENGINE_VERSION,
+    updatedAt: output.updatedAt,
+    marketScope: MARKET_SCOPE,
+    geoPrecision: GEO_PRECISION,
+    detailed: {
+      cities: detailedCities,
+      districts: Object.keys(output.districts || {}),
+      topology: topology
+        ? {
+            district: topology.district,
+            version: topology.topologyVersion,
+            zoneCount: topology.zoneCount,
+            liCount: topology.liCount,
+            path: 'data/topology/zhongshan-b01.json',
+          }
+        : null,
+      addressCoordinatesReady: false,
+      note: '門牌座標（台北市 119 MB / 新北市 200 萬筆）將於下一階段以 Actions 暫存區索引化接入。',
+    },
+    districtOnly: {
+      cities: districtCities,
+    },
+  }, true);
+
+  // 3. building-index.json（預留空殼：雙北建照/使照）
+  const buildingFile = path.join(modulesDir, 'building-index.json');
+  if (!fs.existsSync(buildingFile)) {
+    writeJsonAtomic(buildingFile, {
+      schemaVersion: ENGINE_VERSION,
+      updatedAt: output.updatedAt,
+      status: 'reserved',
+      scope: ['台北市', '新北市'],
+      note: '第二階段預留：雙北建造執照與使用執照摘要（竣工日期、構造、樓層、戶數、停車空間）。',
+      items: {},
+    }, true);
+  }
+
+  // 4. land-index.json（預留空殼：雙北土地使用分區）
+  const landFile = path.join(modulesDir, 'land-index.json');
+  if (!fs.existsSync(landFile)) {
+    writeJsonAtomic(landFile, {
+      schemaVersion: ENGINE_VERSION,
+      updatedAt: output.updatedAt,
+      status: 'reserved',
+      scope: ['台北市', '新北市'],
+      note: '第三階段預留：雙北土地使用分區與管制資訊。',
+      items: {},
+    }, true);
+  }
+}
+
+function loadRecordsFromDir(dir, fallbackCity, extraOptions = {}) {
   if (!fs.existsSync(dir)) {
     return { files: [], records: [] };
   }
@@ -1329,7 +1614,11 @@ function loadRecordsFromDir(dir, fallbackCity) {
     }
 
     for (const row of rawRows) {
-      const normalized = normalizeRecord(row, fallbackCity, { sourceFileName: file });
+      const normalized = normalizeRecord(row, fallbackCity, {
+        sourceFileName: file,
+        topology: extraOptions.topology || null,
+        qualityStats: extraOptions.qualityStats || null,
+      });
       if (normalized) records.push(normalized);
     }
   }
@@ -1375,8 +1664,17 @@ function writeRollingArchives(archiveDir, records, months) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  const archived = loadRecordsFromDir(args.archiveDir, args.city);
-  const raw = loadRecordsFromDir(args.inputDir, args.city);
+  const topology = loadTopologyIfExists();
+  const qualityStats = { rejectedAnomalyCount: 0 };
+
+  if (topology) {
+    console.log(
+      `[build-summary] 已載入拓撲底圖：${topology.district} V${topology.topologyVersion}（${topology.zoneCount} 分區 / ${topology.liCount} 里）`
+    );
+  }
+
+  const archived = loadRecordsFromDir(args.archiveDir, args.city, { topology, qualityStats });
+  const raw = loadRecordsFromDir(args.inputDir, args.city, { topology, qualityStats });
 
   const totalFiles = archived.files.length + raw.files.length;
   if (totalFiles === 0) {
@@ -1440,14 +1738,23 @@ function main() {
     existingCities,
     existingCompsIndex,
     compsIndex,
+    qualityStats,
+    topologyVersion: topology?.topologyVersion || null,
     updatedAt,
   });
   const { _meta, ...output } = built;
 
-  fs.mkdirSync(path.dirname(args.outputFile), { recursive: true });
-  fs.writeFileSync(args.outputFile, `${JSON.stringify(output, null, 2)}\n`, 'utf8');
+  if (args.writeModules) {
+    writeModularOutputs(args.modulesDir, output, topology);
+    console.log(`[build-summary] 已更新獨立資料模組 -> ${args.modulesDir}`);
+  }
 
-  console.log(`[build-summary] 完成！${ENGINE_LABEL}（統計區間：近 ${args.months} 個月，去重後共 ${merged.length} 筆）`);
+  writeJsonAtomic(args.outputFile, output, true);
+
+  console.log(
+    `[build-summary] 完成！${ENGINE_LABEL}（近 ${args.months} 個月去重共 ${merged.length} 筆｜` +
+    `異常過濾 ${qualityStats.rejectedAnomalyCount} 筆｜拓撲定位 ${output.quality.topologyTaggedCount} 筆）`
+  );
   console.log(
     `[build-summary] 涵蓋縣市：${_meta.cityCount} 個｜雙北行政區：${_meta.districtCount} 區 -> ${args.outputFile}`
   );
