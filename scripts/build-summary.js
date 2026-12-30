@@ -30,11 +30,21 @@ const path = require('path');
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DEFAULT_INPUT_DIR = path.join(ROOT_DIR, 'data', 'raw');
 const DEFAULT_ARCHIVE_DIR = path.join(ROOT_DIR, 'data', 'archive');
+const DEFAULT_COMPS_DIR = path.join(ROOT_DIR, 'data', 'comps');
 const DEFAULT_OUTPUT_FILE = path.join(ROOT_DIR, 'data', 'market-summary.json');
 const SQM_TO_PING = 0.3025;
 const UTF8_BOM = '\uFEFF';
-const ENGINE_LABEL = '房地產市調引擎 V1.0.4';
-const ENGINE_VERSION = '1.0.4';
+const ENGINE_LABEL = '房地產市調引擎 V1.0.5';
+const ENGINE_VERSION = '1.0.5';
+const MAX_COMPS_PER_DISTRICT = 800;
+
+const AGE_BANDS = [
+  { key: '0-15年', min: 0, max: 15 },
+  { key: '15-30年', min: 15, max: 30 },
+  { key: '30年以上', min: 30, max: null },
+];
+
+const SPECIAL_NOTE_REGEX = /親友|員工|二親等|關係人|共有人|特殊關係|急售|急買|毛胚|增建|含裝潢|裝潢|法拍|瑕疵|未登記|頂樓加蓋|陽台外推|夾層|債權|抵償|借名|合建|解除契約|地上權/;
 
 const TAIWAN_CITIES = [
   '台北市', '新北市', '基隆市', '桃園市', '新竹市', '新竹縣',
@@ -81,6 +91,17 @@ const ARCHIVE_HEADERS = [
   'unitPriceWan',
   'floor',
   'address',
+  'tradeDateDisplay',
+  'community',
+  'road',
+  'age',
+  'floorNum',
+  'totalFloors',
+  'rooms',
+  'hasParking',
+  'parkingPriceWan',
+  'parkingAreaPing',
+  'isSpecial',
 ];
 
 const SIZE_BUCKETS = [
@@ -115,6 +136,7 @@ function parseArgs(argv) {
   const args = {
     inputDir: DEFAULT_INPUT_DIR,
     archiveDir: DEFAULT_ARCHIVE_DIR,
+    compsDir: DEFAULT_COMPS_DIR,
     outputFile: DEFAULT_OUTPUT_FILE,
     districts: ['中山區'],
     city: '台北市',
@@ -122,6 +144,7 @@ function parseArgs(argv) {
     all: false,
     merge: false,
     writeArchive: true,
+    writeComps: true,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -141,6 +164,9 @@ function parseArgs(argv) {
     } else if (token === '--archive' && argv[i + 1]) {
       args.archiveDir = path.resolve(argv[i + 1]);
       i += 1;
+    } else if (token === '--comps' && argv[i + 1]) {
+      args.compsDir = path.resolve(argv[i + 1]);
+      i += 1;
     } else if (token === '--output' && argv[i + 1]) {
       args.outputFile = path.resolve(argv[i + 1]);
       i += 1;
@@ -154,6 +180,8 @@ function parseArgs(argv) {
       args.merge = true;
     } else if (token === '--no-archive') {
       args.writeArchive = false;
+    } else if (token === '--no-comps') {
+      args.writeComps = false;
     } else if (token === '--help' || token === '-h') {
       printUsage();
       process.exit(0);
@@ -459,6 +487,170 @@ function parseTradeDateDisplay(raw) {
   return parseTradeDate(raw);
 }
 
+const CHINESE_DIGITS = {
+  零: 0, 一: 1, 二: 2, 兩: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+};
+
+function parseChineseFloorNumber(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+  }
+  const s = String(raw).trim();
+  if (!s || s === '全' || s.includes('地下')) return null;
+
+  // 若為「五層,六層」等多層移轉，取第一層
+  const firstPart = s.split(/[,，、~～-]/)[0].trim();
+
+  // 先嘗試阿拉伯數字
+  const numMatch = firstPart.match(/(\d+)/);
+  if (numMatch) {
+    const n = Number(numMatch[1]);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+  }
+
+  // 解析中文數字（例：七層 -> 7, 十層 -> 10, 十四層 -> 14, 二十三層 -> 23）
+  const cnMatch = firstPart.match(/([零一二兩三四五六七八九十百]+)/);
+  if (!cnMatch) return null;
+  const cn = cnMatch[1];
+
+  let total = 0;
+  let current = 0;
+  for (const ch of cn) {
+    if (ch in CHINESE_DIGITS) {
+      current = CHINESE_DIGITS[ch];
+    } else if (ch === '十') {
+      total += (current || 1) * 10;
+      current = 0;
+    } else if (ch === '百') {
+      total += (current || 1) * 100;
+      current = 0;
+    }
+  }
+  total += current;
+  return total > 0 ? total : null;
+}
+
+function parseFloorPair(rawFloor, rawTotalFloors, explicitFl, explicitFt) {
+  let fl = toNumber(explicitFl);
+  fl = Number.isFinite(fl) && fl > 0 ? Math.round(fl) : parseChineseFloorNumber(rawFloor);
+
+  let ft = toNumber(explicitFt);
+  ft = Number.isFinite(ft) && ft > 0 ? Math.round(ft) : parseChineseFloorNumber(rawTotalFloors);
+
+  // 防呆：若移轉樓層大於總樓層，自動對調以確保 fl <= ft
+  if (fl !== null && ft !== null && fl > 0 && ft > 0 && fl > ft) {
+    const tmp = fl;
+    fl = ft;
+    ft = tmp;
+  }
+
+  return { fl, ft };
+}
+
+/**
+ * 嚴格提取純路段名（保留 XX大道／路／街＋X段），徹底剝除縣市、行政區、巷、弄、號、樓、室
+ */
+function extractPureRoadName(address, city, district) {
+  let s = String(address || '').trim().replace(/臺/g, '台');
+  if (!s) return '';
+
+  // 剝除開頭縣市名稱
+  const normCity = normalizeCityName(city);
+  if (normCity && s.startsWith(normCity)) {
+    s = s.slice(normCity.length).trim();
+  } else {
+    for (const c of TAIWAN_CITIES) {
+      if (s.startsWith(c)) {
+        s = s.slice(c.length).trim();
+        break;
+      }
+    }
+  }
+
+  // 剝除開頭行政區名稱
+  const normDist = String(district || '').trim();
+  if (normDist && s.startsWith(normDist)) {
+    s = s.slice(normDist.length).trim();
+  }
+
+  // 先切掉 巷/弄/號/樓/室 之後的內容，避免誤抓
+  const head = s.split(/[巷弄號樓室之\d]/)[0];
+
+  // 優先匹配「XX大道／路／街（＋X段）」
+  const roadMatch = s.match(/^([^巷弄號樓室\s]+?(?:大道|路|街)(?:[一二三四五六七八九十\d]+段)?)/);
+  if (roadMatch) {
+    return roadMatch[1].trim();
+  }
+
+  // 次佳：若無路名但有不含數字/門牌的純地名/街廓文字
+  const cleanHead = head.trim();
+  if (cleanHead && !/[巷弄號樓室]/.test(cleanHead)) {
+    return cleanHead.replace(/^[0-9]+/, '').trim();
+  }
+  return '';
+}
+
+function computeAgeAtTrade(rawCompletion, tradeDateIso, rawExplicitAge) {
+  const explicit = toNumber(rawExplicitAge);
+  if (Number.isFinite(explicit)) {
+    const rounded = Math.round(explicit);
+    return rounded >= 0 && rounded <= 120 ? rounded : null;
+  }
+
+  const completionIso = parseTradeDate(rawCompletion);
+  if (!completionIso) return null;
+
+  const refIso = tradeDateIso || new Date().toISOString().slice(0, 10);
+  const compMs = Date.parse(`${completionIso}T00:00:00Z`);
+  const refMs = Date.parse(`${refIso}T00:00:00Z`);
+  if (!Number.isFinite(compMs) || !Number.isFinite(refMs)) return null;
+
+  const diffYears = (refMs - compMs) / (365.25 * 24 * 3600 * 1000);
+  const age = diffYears < 0 && diffYears > -1 ? 0 : Math.floor(diffYears);
+  if (age < 0 || age > 120) return null;
+  return age;
+}
+
+/**
+ * 單價口徑：若同時具有效車位總價（>0）與車位坪數（>0）且扣除後總價/坪數皆 >0，
+ * 優先回傳拆車位後純屋單價（萬/坪）
+ */
+function computeUnitPriceExcludingParking({
+  totalPriceWan,
+  areaPing,
+  unitPriceWan,
+  parkingPriceWan,
+  parkingAreaPing,
+}) {
+  if (parkingPriceWan > 0 && parkingAreaPing > 0) {
+    const netPrice = totalPriceWan - parkingPriceWan;
+    const netArea = areaPing - parkingAreaPing;
+    if (netPrice > 0 && netArea > 0) {
+      return netPrice / netArea;
+    }
+  }
+  return unitPriceWan;
+}
+
+function hasSpecialNote(note, rawFlag) {
+  const flagStr = String(rawFlag ?? '').trim();
+  if (flagStr === '1' || flagStr === '0') return Number(flagStr);
+  return SPECIAL_NOTE_REGEX.test(String(note || '')) ? 1 : 0;
+}
+
+function findAgeBand(age) {
+  if (age === null || age === undefined || !Number.isFinite(age) || age < 0 || age > 120) {
+    return null;
+  }
+  for (const band of AGE_BANDS) {
+    if (age >= band.min && (band.max === null || age < band.max)) {
+      return band;
+    }
+  }
+  return null;
+}
+
 function makeDedupKey(rec) {
   if (rec.dedupKey) return rec.dedupKey;
   return [
@@ -612,6 +804,64 @@ function normalizeRecord(row, fallbackCity, options = {}) {
   const floor = String(
     pickField(row, ['floor', '移轉層次', '移轉層次(SBUILD)', 'SBUILD', 'sbuild', 'rps09'])
   ).trim();
+  const rawTotalFloors = pickField(row, ['總樓層數', '總樓層數(TBUILD)', 'TBUILD', 'tbuild', 'rps10']);
+  const { fl: floorNum, ft: totalFloors } = parseFloorPair(floor, rawTotalFloors, row.floorNum, row.totalFloors);
+
+  const community = String(
+    pickField(row, ['community', '社區名稱', '建案名稱', '預售屋建案名稱(BUILD_NAME)', 'BUILD_NAME', 'build_name'])
+  ).replace(/\s+/g, ' ').trim();
+  const road = String(row.road || '').trim() || extractPureRoadName(address, city, district);
+
+  const rawCompletion = pickField(row, ['建築完成年月', '建築完成年月(FDATE)', 'FDATE', 'fdate', 'rps14_yyymmddroc']);
+  const age = computeAgeAtTrade(rawCompletion, tradeDate, row.age);
+
+  const rawRooms = toNumber(
+    pickField(row, ['rooms', '建物現況格局-房', '建物現況格局_房(BUILD_R)', 'BUILD_R', 'build_r', 'rps16_quantity'])
+  );
+  const rooms = Number.isFinite(rawRooms) && rawRooms >= 0 ? Math.round(rawRooms) : null;
+
+  // 車位資訊（相容 Archive / 台北市周報[萬,坪] / 內政部與新北市[元,m²]）
+  const rawParkingType = String(
+    pickField(row, ['車位類別', '車位類別及數量(PARKTYPE)', 'PARKTYPE', 'parktype', 'rps23'])
+  ).trim();
+
+  let parkingPriceWan = toNumber(
+    pickField(row, ['parkingPriceWan', '車位移轉總價(萬元)/車位租賃總價(元)(PPRICE)', '車位移轉總價(萬元)', 'PPRICE', 'pprice'])
+  );
+  if (!Number.isFinite(parkingPriceWan)) {
+    const parkingPriceNtd = toNumber(pickField(row, ['車位總價元', 'rps25_amountsunitdollars']));
+    parkingPriceWan = Number.isFinite(parkingPriceNtd) && parkingPriceNtd > 0 ? parkingPriceNtd / 10000 : 0;
+  } else if (parkingPriceWan < 0) {
+    parkingPriceWan = 0;
+  }
+
+  let parkingAreaPing = toNumber(
+    pickField(row, ['parkingAreaPing', '車位移轉總面積(坪)/車位租賃總面積(坪)(PAREA)', '車位移轉總面積(坪)', 'PAREA', 'parea'])
+  );
+  if (!Number.isFinite(parkingAreaPing)) {
+    const parkingAreaSqm = toNumber(pickField(row, ['車位移轉總面積平方公尺', 'rps24_area']));
+    parkingAreaPing = Number.isFinite(parkingAreaSqm) && parkingAreaSqm > 0 ? parkingAreaSqm * SQM_TO_PING : 0;
+  } else if (parkingAreaPing < 0) {
+    parkingAreaPing = 0;
+  }
+
+  const explicitHasParking = String(row.hasParking ?? '').trim();
+  const hasParking =
+    explicitHasParking === '1' || explicitHasParking === '0'
+      ? Number(explicitHasParking)
+      : (rawParkingType || parkingPriceWan > 0 || parkingAreaPing > 0 || tradeTarget.includes('車位') ? 1 : 0);
+
+  // 優先使用拆車位後純屋單價
+  const effectiveUnitPrice = computeUnitPriceExcludingParking({
+    totalPriceWan,
+    areaPing,
+    unitPriceWan,
+    parkingPriceWan,
+    parkingAreaPing,
+  });
+
+  const note = String(pickField(row, ['備註', '備註(RMNOTE)', 'RMNOTE', 'rmnote', 'rps26'])).trim();
+  const isSpecial = hasSpecialNote(note, row.isSpecial);
 
   const normalized = {
     dedupKey: String(row.dedupKey || '').trim(),
@@ -622,9 +872,19 @@ function normalizeRecord(row, fallbackCity, options = {}) {
     buildingType,
     areaPing: round2(areaPing),
     totalPriceWan: round1(totalPriceWan),
-    unitPriceWan: round1(unitPriceWan),
+    unitPriceWan: round1(effectiveUnitPrice),
     floor,
     address,
+    community,
+    road,
+    age,
+    floorNum,
+    totalFloors,
+    rooms,
+    hasParking,
+    parkingPriceWan: parkingPriceWan > 0 ? round1(parkingPriceWan) : 0,
+    parkingAreaPing: parkingAreaPing > 0 ? round2(parkingAreaPing) : 0,
+    isSpecial,
   };
   normalized.dedupKey = makeDedupKey(normalized);
   return normalized;
@@ -769,7 +1029,43 @@ function computeStatsBlock(records) {
     ratio: round1(((priceCounts.get(b.range) || 0) / count) * 100),
   })).sort((a, b) => b.ratio - a.ratio);
 
-  return {
+  // 4. C 層：建物類型 × 屋齡帶統計（0-15年 / 15-30年 / 30年以上）
+  const ageBandGroups = new Map();
+  for (const rec of records) {
+    const band = findAgeBand(rec.age);
+    if (!band) continue;
+    let typeMap = ageBandGroups.get(rec.buildingType);
+    if (!typeMap) {
+      typeMap = new Map();
+      ageBandGroups.set(rec.buildingType, typeMap);
+    }
+    const list = typeMap.get(band.key) || [];
+    list.push(rec.unitPriceWan);
+    typeMap.set(band.key, list);
+  }
+
+  const byTypeAgeBand = {};
+  for (const [bType, typeMap] of ageBandGroups.entries()) {
+    const typeOut = {};
+    for (const band of AGE_BANDS) {
+      const units = typeMap.get(band.key);
+      if (!units || units.length === 0) continue;
+      const sorted = units.slice().sort((a, b) => a - b);
+      const sum = sorted.reduce((acc, v) => acc + v, 0);
+      typeOut[band.key] = {
+        sampleCount: sorted.length,
+        avg: round1(sum / sorted.length),
+        median: round1(percentile(sorted, 0.5)),
+        p25: round1(percentile(sorted, 0.25)),
+        p75: round1(percentile(sorted, 0.75)),
+      };
+    }
+    if (Object.keys(typeOut).length > 0) {
+      byTypeAgeBand[bType] = typeOut;
+    }
+  }
+
+  const block = {
     sampleCount: count,
     oldestTradeDate,
     latestTradeDate,
@@ -780,6 +1076,10 @@ function computeStatsBlock(records) {
     popularSizeRanges,
     popularPriceRanges,
   };
+  if (Object.keys(byTypeAgeBand).length > 0) {
+    block.byTypeAgeBand = byTypeAgeBand;
+  }
+  return block;
 }
 
 function computeDistrictSummary(district, records) {
@@ -822,7 +1122,109 @@ function isDualCityDistrictRecord(rec) {
 }
 
 /**
- * 建立 V1.0.3 三層彙總結構：national / cities / districts
+ * 轉換單筆紀錄為精簡可比成交項目（嚴格去個資、統一 key 名稱供 CRM 解析）
+ */
+function toCompactCompItem(rec) {
+  return {
+    d: String(rec.tradeDateDisplay || rec.tradeDate || ''),
+    cm: String(rec.community || ''),
+    rd: String(rec.road || ''),
+    t: String(rec.buildingType || '其他'),
+    u: round1(rec.unitPriceWan),
+    p: round1(rec.totalPriceWan),
+    s: round2(rec.areaPing),
+    a: rec.age === null || rec.age === undefined ? null : Math.round(rec.age),
+    fl: rec.floorNum === null || rec.floorNum === undefined ? null : Math.round(rec.floorNum),
+    ft: rec.totalFloors === null || rec.totalFloors === undefined ? null : Math.round(rec.totalFloors),
+    rm: rec.rooms === null || rec.rooms === undefined ? null : Math.round(rec.rooms),
+    pk: rec.hasParking ? 1 : 0,
+    pkp: rec.parkingPriceWan > 0 ? round1(rec.parkingPriceWan) : 0,
+    pks: rec.parkingAreaPing > 0 ? round2(rec.parkingAreaPing) : 0,
+    sp: rec.isSpecial ? 1 : 0,
+  };
+}
+
+/**
+ * 依雙北 41 區產出精簡可比成交 JSON 資料與頂層 compsIndex
+ */
+function buildDistrictComps(merged, options = {}) {
+  const {
+    maxPerDistrict = MAX_COMPS_PER_DISTRICT,
+    updatedAt = new Date().toISOString().slice(0, 10),
+  } = options;
+
+  const groups = new Map();
+  for (const rec of merged) {
+    if (!isDualCityDistrictRecord(rec)) continue;
+    const list = groups.get(rec.district) || [];
+    list.push(rec);
+    groups.set(rec.district, list);
+  }
+
+  const files = {};
+  const indexDistricts = {};
+
+  for (const [district, list] of groups.entries()) {
+    // 依成交日 d 由新到舊排序，最多保留最新 maxPerDistrict 筆
+    const sorted = list.slice().sort((a, b) => {
+      const da = String(a.tradeDateDisplay || a.tradeDate || '');
+      const db = String(b.tradeDateDisplay || b.tradeDate || '');
+      const ka = /^\d{4}-\d{2}$/.test(da) ? `${da}-01` : (a.tradeDate || da);
+      const kb = /^\d{4}-\d{2}$/.test(db) ? `${db}-01` : (b.tradeDate || db);
+      if (ka !== kb) return kb.localeCompare(ka);
+      return b.totalPriceWan - a.totalPriceWan;
+    });
+
+    const sliced = sorted.slice(0, maxPerDistrict);
+    const { oldestTradeDate, latestTradeDate } = computeTradeDateRange(sliced);
+    const city = normalizeCityName(sliced[0]?.city) || inferCity(district, '台北市');
+    const items = sliced.map(toCompactCompItem);
+
+    files[district] = {
+      version: ENGINE_VERSION,
+      city,
+      district,
+      updatedAt,
+      oldestTradeDate,
+      latestTradeDate,
+      count: items.length,
+      items,
+    };
+    indexDistricts[district] = items.length;
+  }
+
+  return {
+    compsIndex: {
+      baseUrl: 'data/comps/',
+      districts: indexDistricts,
+    },
+    files,
+  };
+}
+
+function writeDistrictComps(compsDir, compsFiles) {
+  fs.mkdirSync(compsDir, { recursive: true });
+  let maxBytes = 0;
+  let maxDistrict = '';
+  const written = [];
+
+  for (const [district, payload] of Object.entries(compsFiles)) {
+    const filePath = path.join(compsDir, `${district}.json`);
+    const content = JSON.stringify(payload);
+    fs.writeFileSync(filePath, content, 'utf8');
+    const bytes = Buffer.byteLength(content, 'utf8');
+    if (bytes > maxBytes) {
+      maxBytes = bytes;
+      maxDistrict = district;
+    }
+    written.push({ district, filePath, count: payload.count, bytes });
+  }
+
+  return { written, maxBytes, maxDistrict };
+}
+
+/**
+ * 建立 V1.0.5 三層彙總結構：national / cities / districts + compsIndex
  */
 function buildMarketSummary(merged, options = {}) {
   const {
@@ -831,6 +1233,8 @@ function buildMarketSummary(merged, options = {}) {
     months = 6,
     existingDistricts = {},
     existingCities = {},
+    existingCompsIndex = null,
+    compsIndex = null,
     updatedAt = new Date().toISOString().slice(0, 10),
   } = options;
 
@@ -872,6 +1276,11 @@ function buildMarketSummary(merged, options = {}) {
     nextDistricts[district] = computeDistrictSummary(district, list);
   }
 
+  const mergedCompsDistricts = {
+    ...(existingCompsIndex?.districts || {}),
+    ...(compsIndex?.districts || {}),
+  };
+
   return {
     updatedAt,
     engine: ENGINE_LABEL,
@@ -879,7 +1288,11 @@ function buildMarketSummary(merged, options = {}) {
     windowMonths: months,
     oldestTradeDate: national?.oldestTradeDate ?? null,
     latestTradeDate: national?.latestTradeDate ?? null,
-    note: `由 scripts/build-summary.js 依近 ${months} 個月去重實價登錄資料自動計算產生（含全台、縣市與雙北 41 區三層彙總）。`,
+    note: `由 scripts/build-summary.js 依近 ${months} 個月去重實價登錄資料自動計算產生（含全台、縣市、雙北 41 區、屋齡帶切片與精簡可比成交索引）。`,
+    compsIndex: {
+      baseUrl: compsIndex?.baseUrl || existingCompsIndex?.baseUrl || 'data/comps/',
+      districts: mergedCompsDistricts,
+    },
     national,
     cities: nextCities,
     districts: nextDistricts,
@@ -992,14 +1405,31 @@ function main() {
 
   let existingDistricts = {};
   let existingCities = {};
+  let existingCompsIndex = null;
   if (args.merge && fs.existsSync(args.outputFile)) {
     try {
       const existing = JSON.parse(fs.readFileSync(args.outputFile, 'utf8'));
       existingDistricts = existing.districts || {};
       existingCities = existing.cities || {};
+      existingCompsIndex = existing.compsIndex || null;
     } catch (err) {
       console.warn(`[build-summary] 讀取既有檔案失敗，將忽略 --merge：${err.message}`);
     }
+  }
+
+  const updatedAt = new Date().toISOString().slice(0, 10);
+  const { compsIndex, files: compsFiles } = buildDistrictComps(merged, {
+    maxPerDistrict: MAX_COMPS_PER_DISTRICT,
+    updatedAt,
+  });
+
+  if (args.writeComps && Object.keys(compsFiles).length > 0) {
+    const compsResult = writeDistrictComps(args.compsDir, compsFiles);
+    const maxKb = (compsResult.maxBytes / 1024).toFixed(1);
+    console.log(
+      `[build-summary] 已產出精簡可比成交檔：${compsResult.written.length} 區 -> ${args.compsDir}` +
+      `（最大單檔：${compsResult.maxDistrict}.json ${maxKb} KB）`
+    );
   }
 
   const built = buildMarketSummary(merged, {
@@ -1008,6 +1438,9 @@ function main() {
     months: args.months,
     existingDistricts,
     existingCities,
+    existingCompsIndex,
+    compsIndex,
+    updatedAt,
   });
   const { _meta, ...output } = built;
 
@@ -1029,9 +1462,18 @@ module.exports = {
   MOI_CITY_CODE_MAP,
   TAIPEI_DISTRICTS,
   NEW_TAIPEI_DISTRICTS,
+  AGE_BANDS,
+  MAX_COMPS_PER_DISTRICT,
   parseCsv,
   parseTradeDate,
   parseTradeDateDisplay,
+  parseChineseFloorNumber,
+  parseFloorPair,
+  extractPureRoadName,
+  computeAgeAtTrade,
+  computeUnitPriceExcludingParking,
+  hasSpecialNote,
+  findAgeBand,
   normalizeBuildingType,
   normalizeCityName,
   detectCityFromAddress,
@@ -1045,6 +1487,9 @@ module.exports = {
   computeDistrictSummary,
   computeCitySummary,
   computeNationalSummary,
+  toCompactCompItem,
+  buildDistrictComps,
+  writeDistrictComps,
   buildMarketSummary,
   toCsvText,
 };
