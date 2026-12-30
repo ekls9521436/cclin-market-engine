@@ -1,6 +1,10 @@
-# 房地產市調引擎 V1.1.0 (`cclin-market-engine`)
+# 房地產市調引擎 V1.1.1 (`cclin-market-engine`)
 
-從「市場行情統計工具」進化為 **「地址定位＋可比成交＋價格判斷」** 的純靜態實務市調核心。透過 **GitHub Actions** 定期自動抓取雙北與全台實價登錄資料，經由 **GitHub Pages** 提供靜態 JSON 與純前端 JS 模組，供 `C.C.LIN CRM` 直接串接（零資料庫、零 AI API、100% 向下相容 V1.0.x）。
+從「市場行情統計工具」進化為 **「地址定位＋可比成交＋價格判斷」** 的純靜態實務市調核心。透過 **GitHub Actions** 定期自動抓取雙北與全台實價登錄資料，經由 **GitHub Pages** 提供靜態 JSON 與純前端 JS 模組，供 `C.C.LIN CRM` 直接串接（零資料庫、零 AI API、100% 向下相容 V1.0.x / V1.1.0）。
+
+## V1.1.1 微調內容
+- **`data/comps/<行政區>.json` 新增選填地址欄位 `ad`**：來源取自實價登錄原始門牌／區間地址（`rec.address`），自動清除前置重複縣市與行政區（例：`臺北市大安區臥龍街188巷1~30號` → `臥龍街188巷1~30號`）並壓縮多餘空白；若清理後為空或與 `rd` 完全相同則省略以維持體積精簡。原有 `rd`（純路段）與所有既有欄位 100% 保留。
+- 版本號同步更新為 `房地產市調引擎 V1.1.1`（`version: "1.1.1"`）。
 
 ## 專案結構
 
@@ -8,15 +12,15 @@
 cclin-market-engine/
 ├── .github/
 │   └── workflows/
-│       └── update-market.yml           # 每週三、日 08:08 自動抓取＋累積＋發布
+│       └── update-market.yml           # 每日台灣時間 09:17 自動增量檢查＋累積＋發布（V1.1.1）
 ├── data/
 │   ├── raw/                            # 收件匣：API 暫存檔／手動上傳 CSV
 │   ├── archive/                        # 滾動 6 個月去重精簡 CSV（含來源、原始識別碼、拓撲欄位）
-│   ├── comps/                          # 雙北 41 區精簡可比成交 JSON（依類型平衡保留，最多 800 筆/區）
+│   ├── comps/                          # 雙北 41 區精簡可比成交 JSON（依類型平衡保留，最多 800 筆/區，含 `ad`）
 │   ├── topology/
 │   │   ├── 中山區_B01-1_道路底圖_V1.3.txt # 原始拓撲底圖
 │   │   └── zhongshan-b01.json          # 編譯後靜態拓撲 JSON（4 分區 Z1–Z4 / 42 里）
-│   └── market-summary.json             # 三層彙總＋屋齡帶＋品質報告＋compsIndex（V1.1.0）
+│   └── market-summary.json             # 三層彙總＋屋齡帶＋品質報告＋compsIndex（V1.1.1）
 ├── scripts/
 │   ├── build-topology.js               # B01-1 拓撲底圖轉 JSON 工具
 │   ├── fetch-raw.js                    # 三源抓取腳本（全國季報 / 台北市API / 新北市API）

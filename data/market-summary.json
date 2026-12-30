@@ -1,7 +1,7 @@
 {
   "updatedAt": "2026-12-30",
-  "engine": "房地產市調引擎 V1.1.0",
-  "version": "1.1.0",
+  "engine": "房地產市調引擎 V1.1.1",
+  "version": "1.1.1",
   "windowMonths": 6,
   "marketScope": {
     "taipei": "detailed",

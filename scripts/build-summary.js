@@ -36,8 +36,8 @@ const DEFAULT_TOPOLOGY_FILE = path.join(ROOT_DIR, 'data', 'topology', 'zhongshan
 const DEFAULT_OUTPUT_FILE = path.join(ROOT_DIR, 'data', 'market-summary.json');
 const SQM_TO_PING = 0.3025;
 const UTF8_BOM = '\uFEFF';
-const ENGINE_LABEL = '房地產市調引擎 V1.1.0';
-const ENGINE_VERSION = '1.1.0';
+const ENGINE_LABEL = '房地產市調引擎 V1.1.1';
+const ENGINE_VERSION = '1.1.1';
 const MAX_COMPS_PER_DISTRICT = 800;
 const MIN_REASONABLE_UNIT_PRICE = 5;   // 萬/坪，過濾明顯異常低價
 const MAX_REASONABLE_UNIT_PRICE = 400; // 萬/坪，過濾明顯異常高價
@@ -1340,13 +1340,46 @@ function isDualCityDistrictRecord(rec) {
 }
 
 /**
+ * 清理可比成交原始地址供 `ad` 欄位使用：
+ *   - 去掉前置重複的縣市與行政區（支援 臺/台 混用）
+ *   - 連續空白壓縮為單一空白並 trim
+ *   - 若清理後為空或與 `rd` 完全相同則回傳空字串（省略 `ad` 以節省體積）
+ */
+function formatCompAddress(rawAddress, city, district, road) {
+  let s = String(rawAddress || '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+
+  const esc = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const cityToPat = (c) => esc(String(c || '').trim()).replace(/[台臺]/g, '[台臺]');
+  const cNorm = normalizeCityName(city);
+  const dNorm = String(district || '').trim();
+
+  if (cNorm && dNorm) {
+    s = s.replace(new RegExp(`^${cityToPat(cNorm)}\\s*${esc(dNorm)}\\s*`), '');
+  } else if (cNorm) {
+    s = s.replace(new RegExp(`^${cityToPat(cNorm)}\\s*`), '');
+  }
+  if (dNorm) {
+    s = s.replace(new RegExp(`^${esc(dNorm)}\\s*`), '');
+  }
+
+  s = s.replace(/\s+/g, ' ').trim();
+  const rd = String(road || '').trim();
+  if (!s || (rd && s === rd)) return '';
+  return s;
+}
+
+/**
  * 轉換單筆紀錄為精簡可比成交項目（嚴格去個資、統一 key 名稱供 CRM 解析）
  */
 function toCompactCompItem(rec) {
+  const rd = String(rec.road || '');
+  const ad = formatCompAddress(rec.address, rec.city, rec.district, rd);
   return {
     d: String(rec.tradeDateDisplay || rec.tradeDate || ''),
     cm: String(rec.community || ''),
-    rd: String(rec.road || ''),
+    rd,
+    ...(ad ? { ad } : {}),
     t: String(rec.buildingType || '其他'),
     u: round1(rec.unitPriceWan),
     p: round1(rec.totalPriceWan),
