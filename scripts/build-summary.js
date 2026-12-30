@@ -882,6 +882,8 @@ function normalizeRecord(row, fallbackCity, options = {}) {
   const address = String(
     pickField(row, [
       'address',
+      '土地位置建物門牌',
+      '土地位置建物門牌(LOCATION)',
       '土地區段位置建物區段門牌',
       '土地區段位置或建物區門牌(LOCATION)',
       '土地區段位置或建物區門牌',
@@ -1025,16 +1027,102 @@ function getCutoffDateIso(months, now = new Date()) {
   return d.toISOString().slice(0, 10);
 }
 
+function recordCompletenessScore(rec) {
+  let score = 0;
+  if (rec.address) score += 8;
+  if (rec.road) score += 6;
+  if (rec.zoneId) score += 5;
+  if (rec.liName) score += 4;
+  if (rec.community) score += 2;
+  if (rec.rawId) score += 3;
+  if (rec.age !== null && rec.age !== undefined) score += 2;
+  if (rec.floorNum !== null && rec.floorNum !== undefined) score += 1;
+  if (rec.totalFloors !== null && rec.totalFloors !== undefined) score += 1;
+  if (rec.parkingPriceWan > 0 && rec.parkingAreaPing > 0) score += 1;
+  return score;
+}
+
+function makeCoreSignature(rec) {
+  return [
+    rec.city,
+    rec.district,
+    rec.tradeDate || '',
+    String(rec.floor || '').replace(/\s+/g, ''),
+    round1(rec.areaPing),
+    round1(rec.totalPriceWan),
+  ].join('|');
+}
+
+function pickMoreCompleteRecord(prev, next) {
+  const prevScore = recordCompletenessScore(prev);
+  const nextScore = recordCompletenessScore(next);
+  if (nextScore > prevScore) return next;
+  if (prevScore > nextScore) return prev;
+  // 同完整度時，優先採新讀入者（raw 覆蓋 archive）
+  return next;
+}
+
 /**
- * 合併並去重（同 key 以較完整或較新讀入者覆蓋），並保留近 N 個月資料
+ * 合併並去重（優先保留 address / road / zoneId / liName 非空的較完整紀錄），
+ * 並以 rawId 與核心交易簽章自動回填舊 archive 中的空地址 moi_csv 紀錄。
  */
 function deduplicateAndFilterWindow(records, months, now = new Date()) {
   const cutoffIso = getCutoffDateIso(months, now);
   const byKey = new Map();
+  const keyByRawId = new Map();
+  const emptyAddrKeysBySig = new Map();
+  const fullAddrKeysBySig = new Map();
 
   for (const rec of records) {
     if (rec.tradeDate && rec.tradeDate < cutoffIso) continue;
+
+    // 1. 相同 dedupKey 直接擇優保留
+    if (byKey.has(rec.dedupKey)) {
+      byKey.set(rec.dedupKey, pickMoreCompleteRecord(byKey.get(rec.dedupKey), rec));
+      continue;
+    }
+
+    // 2. 相同 rawId（跨空地址/有地址重抓同一筆）擇優合併
+    const rawIdKey = rec.rawId ? `${rec.city}|${rec.district}|${rec.rawId}` : '';
+    if (rawIdKey && keyByRawId.has(rawIdKey)) {
+      const existingKey = keyByRawId.get(rawIdKey);
+      const prev = byKey.get(existingKey);
+      const winner = pickMoreCompleteRecord(prev, rec);
+      if (winner.dedupKey !== existingKey) {
+        byKey.delete(existingKey);
+        byKey.set(winner.dedupKey, winner);
+        keyByRawId.set(rawIdKey, winner.dedupKey);
+      } else {
+        byKey.set(existingKey, winner);
+      }
+      continue;
+    }
+
+    // 3. 若無 rawId，利用核心交易簽章將「空地址舊紀錄」與「有地址新紀錄」合并回填
+    const sig = makeCoreSignature(rec);
+    if (rec.address) {
+      if (emptyAddrKeysBySig.has(sig)) {
+        const oldEmptyKey = emptyAddrKeysBySig.get(sig);
+        const oldRec = byKey.get(oldEmptyKey);
+        if (oldRec && !oldRec.address) {
+          byKey.delete(oldEmptyKey);
+          emptyAddrKeysBySig.delete(sig);
+        }
+      }
+      byKey.set(rec.dedupKey, rec);
+      if (rawIdKey) keyByRawId.set(rawIdKey, rec.dedupKey);
+      fullAddrKeysBySig.set(sig, rec.dedupKey);
+      continue;
+    }
+
+    // 目前這筆是空地址：若同簽章已有有地址紀錄，直接略過避免覆蓋
+    if (fullAddrKeysBySig.has(sig)) {
+      continue;
+    }
+
     byKey.set(rec.dedupKey, rec);
+    if (rawIdKey) keyByRawId.set(rawIdKey, rec.dedupKey);
+    emptyAddrKeysBySig.set(sig, rec.dedupKey);
   }
 
   return Array.from(byKey.values()).sort((a, b) => {

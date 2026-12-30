@@ -44,10 +44,12 @@
       return {
         city: '',
         district: '',
+        liHint: '',
         road: '',
         lane: null,
         alley: null,
         houseNumber: null,
+        houseNumberRange: null,
         subNumber: null,
         floor: null,
         raw: '',
@@ -87,12 +89,26 @@
 
     const laneMatch = rest.match(/(\d+)巷/);
     const alleyMatch = rest.match(/(\d+)弄/);
-    const numMatch = rest.match(/(\d+)(?:之(\d+))?號/);
+    // 支援 MOI 實價登錄遮罩門牌區間（例：1~30號、31~60號、151~180號）
+    const rangeMatch = rest.match(/(\d+)\s*[~～\-]\s*(\d+)\s*號/);
+    const numMatch = !rangeMatch ? rest.match(/(\d+)(?:之(\d+))?號/) : null;
     const floorMatch = rest.match(/(\d+)樓/);
 
-    // 處理無「號」但結尾只有數字門牌的簡寫
-    let houseNumber = numMatch ? Number(numMatch[1]) : null;
-    if (houseNumber === null && !laneMatch && !alleyMatch) {
+    let houseNumberRange = null;
+    let houseNumber = null;
+    if (rangeMatch) {
+      const a = Number(rangeMatch[1]);
+      const b = Number(rangeMatch[2]);
+      const start = Math.min(a, b);
+      const end = Math.max(a, b);
+      houseNumberRange = [start, end];
+      if (start === end) {
+        houseNumber = start;
+      }
+    } else if (numMatch) {
+      houseNumber = Number(numMatch[1]);
+    } else if (!laneMatch && !alleyMatch) {
+      // 處理無「號」但結尾只有數字門牌的簡寫
       const bareNum = rest.match(/^(\d+)/);
       if (bareNum) houseNumber = Number(bareNum[1]);
     }
@@ -100,10 +116,12 @@
     return {
       city,
       district,
+      liHint,
       road,
       lane: laneMatch ? Number(laneMatch[1]) : null,
       alley: alleyMatch ? Number(alleyMatch[1]) : null,
       houseNumber,
+      houseNumberRange,
       subNumber: numMatch && numMatch[2] ? Number(numMatch[2]) : null,
       floor: floorMatch ? Number(floorMatch[1]) : null,
       raw: original,
@@ -116,6 +134,23 @@
       const min = Array.isArray(r) ? r[0] : r.min;
       const max = Array.isArray(r) ? r[1] : r.max;
       if (num >= min && num <= max) return true;
+    }
+    return false;
+  }
+
+  function rangeHasParityOverlap(start, end, parity, ranges) {
+    if (!Number.isFinite(start) || !Number.isFinite(end) || !Array.isArray(ranges)) return false;
+    const s = Math.min(start, end);
+    const e = Math.max(start, end);
+    for (const r of ranges) {
+      const min = Array.isArray(r) ? r[0] : r.min;
+      const max = Array.isArray(r) ? r[1] : r.max;
+      const lo = Math.max(s, min);
+      const hi = Math.min(e, max);
+      if (lo > hi) continue;
+      if (lo < hi) return true;
+      const wantRem = parity === 'even' ? 0 : 1;
+      if (lo % 2 === wantRem) return true;
     }
     return false;
   }
@@ -148,7 +183,7 @@
       }
     }
 
-    // 2. 門牌單偶數區間比對
+    // 2. 單一門牌單偶數區間比對
     if (parsed.houseNumber !== null) {
       const n = parsed.houseNumber;
       const isEven = n % 2 === 0;
@@ -167,6 +202,17 @@
       }
     }
 
+    // 2b. MOI 遮罩門牌區間重疊比對（例：1~30號、31~60號）
+    if (Array.isArray(parsed.houseNumberRange) && parsed.houseNumberRange.length === 2) {
+      const [start, end] = parsed.houseNumberRange;
+      if (
+        rangeHasParityOverlap(start, end, 'odd', roadEntry.odd) ||
+        rangeHasParityOverlap(start, end, 'even', roadEntry.even)
+      ) {
+        return { score: 80, level: 'houseNumberRange' };
+      }
+    }
+
     // 3. 僅路段名稱吻合
     return { score: 30, level: 'road' };
   }
@@ -180,10 +226,12 @@
       : {
           city: normalizeText(rawAddress?.city),
           district: normalizeText(rawAddress?.district),
+          liHint: normalizeText(rawAddress?.liHint || rawAddress?.liName || '').replace(/里$/, ''),
           road: normalizeRoadName(rawAddress?.road),
           lane: rawAddress?.lane ?? null,
           alley: rawAddress?.alley ?? null,
           houseNumber: rawAddress?.houseNumber ?? null,
+          houseNumberRange: Array.isArray(rawAddress?.houseNumberRange) ? rawAddress.houseNumberRange : null,
           latitude: rawAddress?.latitude ?? null,
           longitude: rawAddress?.longitude ?? null,
           raw: normalizeText(rawAddress?.address || rawAddress?.raw || ''),
@@ -195,10 +243,12 @@
       zoneId: null,
       zoneName: null,
       liName: null,
+      liHint: parsed.liHint || '',
       road: parsed.road || '',
       lane: parsed.lane ?? null,
       alley: parsed.alley ?? null,
       houseNumber: parsed.houseNumber ?? null,
+      houseNumberRange: parsed.houseNumberRange ?? null,
       latitude: typeof rawAddress === 'object' && rawAddress?.latitude != null ? Number(rawAddress.latitude) : null,
       longitude: typeof rawAddress === 'object' && rawAddress?.longitude != null ? Number(rawAddress.longitude) : null,
       topologyVersion: topology?.topologyVersion || null,
@@ -257,6 +307,29 @@
     }
 
     if (hits.length === 0) {
+      // 若路段與地標皆未命中，但地址帶有里別提示，直接利用 liHint 對應
+      if (parsed.liHint) {
+        const liMatch = topology.lis.find((l) => l.liName === parsed.liHint);
+        if (liMatch) {
+          return {
+            ...base,
+            city: topology.city || base.city,
+            district: topology.district || base.district,
+            zoneId: liMatch.zoneId,
+            zoneName: liMatch.zoneName,
+            liName: liMatch.liName,
+            matchLevel: 'liHint',
+            ambiguous: false,
+            needsReview: true,
+            candidates: [{
+              zoneId: liMatch.zoneId,
+              zoneName: liMatch.zoneName,
+              liName: liMatch.liName,
+              matchLevel: 'liHint',
+            }],
+          };
+        }
+      }
       return {
         ...base,
         needsReview: Boolean(parsed.road),
@@ -264,10 +337,25 @@
     }
 
     hits.sort((a, b) => b.score - a.score);
-    const topScore = hits[0].score;
-    const topHits = hits.filter((h) => h.score === topScore);
+    let topScore = hits[0].score;
+    let topHits = hits.filter((h) => h.score === topScore);
+
+    // 若有里別提示（liHint），於歧義或低分（僅路段吻合）時輔助精準收斂
+    if (parsed.liHint) {
+      const topLiHits = topHits.filter((h) => h.liName === parsed.liHint);
+      if (topLiHits.length > 0 && topHits.length > 1) {
+        topHits = topLiHits;
+      } else if (topScore < 80) {
+        const anyLiHits = hits.filter((h) => h.liName === parsed.liHint);
+        if (anyLiHits.length > 0) {
+          topHits = anyLiHits;
+          topScore = Math.max(topScore, 75);
+        }
+      }
+    }
+
     const ambiguous = topHits.length > 1;
-    const needsReview = ambiguous || topScore < 80;
+    const needsReview = ambiguous || topScore < 75;
 
     return {
       ...base,
