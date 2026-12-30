@@ -2,8 +2,8 @@ name: Update Market Summary
 
 on:
   schedule:
-    # 每週三台灣時間上午 10:00（UTC 02:00）自動抓取並更新行情
-    - cron: '0 2 * * 3'
+    # 每週三、週日台灣時間上午 08:08（UTC 00:08），避開整點尖峰並提供雙次備援
+    - cron: '8 0 * * 0,3'
   workflow_dispatch:
     inputs:
       source:
