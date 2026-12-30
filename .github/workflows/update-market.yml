@@ -2,12 +2,12 @@ name: Update Market Summary
 
 on:
   schedule:
-    # 每日台灣時間 09:17（UTC 01:17）增量檢查並更新
+    # 每日台灣時間上午 09:17（UTC 01:17）增量檢查：官方有新資料才重算發布，避開整點尖峰
     - cron: '17 1 * * *'
   workflow_dispatch:
     inputs:
       source:
-        description: '資料來源（預設 all：內政部季報＋雙北補充驗證）'
+        description: '同步來源（預設 all：內政部主源＋台北周報補充＋新北交叉驗證）'
         required: false
         default: 'all'
         type: choice
@@ -33,7 +33,7 @@ on:
         default: '6'
         type: string
       force:
-        description: '強制重抓（忽略 checksum 快取）'
+        description: '強制重拉並重算（即使官方 checksum 未變動，用於回填舊資料）'
         required: false
         default: false
         type: boolean
@@ -53,18 +53,18 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Sync official data sources (V1.1.0)
+      - name: Incremental sync official sources (with retry & checksum)
+        id: sync
         env:
           INPUT_SOURCE: ${{ inputs.source || 'all' }}
           INPUT_CITIES: ${{ inputs.cities || 'a,b,c,d,e,f,g,h,i,j,k,m,n,o,p,q,t,u,v,w,x,z' }}
           INPUT_SEASON: ${{ inputs.season || '' }}
-          INPUT_FORCE: ${{ inputs.force || false }}
+          INPUT_FORCE: ${{ inputs.force || 'false' }}
         run: |
-          if [ "$INPUT_SOURCE" = "skip" ]; then
-            echo "跳過抓檔，直接使用既有資料重算。"
-            exit 0
+          ARGS="--source $INPUT_SOURCE"
+          if [ -n "$INPUT_CITIES" ]; then
+            ARGS="$ARGS --cities $INPUT_CITIES"
           fi
-          ARGS="--source $INPUT_SOURCE --cities $INPUT_CITIES"
           if [ -n "$INPUT_SEASON" ]; then
             ARGS="$ARGS --season $INPUT_SEASON"
           fi
@@ -74,18 +74,32 @@ jobs:
           echo "執行：node scripts/sync-sources.js $ARGS"
           node scripts/sync-sources.js $ARGS
 
-      - name: Build rolling market summary & comps (V1.1.0)
+      - name: Build staged market summary & modular outputs (V1.1.1)
+        if: steps.sync.outputs.has_changes == 'true' || inputs.force == true || inputs.source == 'skip'
         env:
           INPUT_MONTHS: ${{ inputs.months || '6' }}
         run: |
           node scripts/build-summary.js --all --months "$INPUT_MONTHS" --output data/market-summary.tmp.json
 
-      - name: Validate and promote summary (Self-healing gate)
+      - name: Validate and atomically promote market-summary.json
+        if: steps.sync.outputs.has_changes == 'true' || inputs.force == true || inputs.source == 'skip'
         run: |
-          node scripts/validate-data.js --candidate data/market-summary.tmp.json --target data/market-summary.json --promote
+          if [ -f data/market-summary.tmp.json ]; then
+            node scripts/validate-data.js \
+              --candidate data/market-summary.tmp.json \
+              --target data/market-summary.json \
+              --metadata data/metadata.json \
+              --promote
+          else
+            echo "未產生暫存候選檔（可能尚無原始資料），保留既有正式檔。"
+          fi
+
+      - name: Clean up residual temp file
+        if: always()
+        run: |
           rm -f data/market-summary.tmp.json
 
-      - name: Commit and push updated data
+      - name: Commit and push updated outputs and metadata (exclude data/raw/)
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -96,8 +110,8 @@ jobs:
             fi
           done
           if git diff --cached --quiet; then
-            echo "沒有新的統計數據變動，無需提交。"
+            echo "沒有新的統計數據或 metadata 變動，無需提交。"
           else
-            git commit -m "chore(data): update market data v1.1.0 ($(date -u +%Y-%m-%d))"
+            git commit -m "chore(data): update market data v1.1.1 ($(date -u +%Y-%m-%d))"
             git push
           fi
