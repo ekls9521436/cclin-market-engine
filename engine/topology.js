@@ -70,6 +70,14 @@
       rest = rest.slice(district.length);
     }
 
+    // 臺北市周報常見地址格式會包含里別（例：中原里民生東路二段48號）
+    let liHint = '';
+    const liMatch = rest.match(/^([^路街大道\d]{1,4}里)(?:\d+鄰)?/);
+    if (liMatch) {
+      liHint = liMatch[1].replace(/里$/, '');
+      rest = rest.slice(liMatch[0].length);
+    }
+
     let road = '';
     const roadMatch = rest.match(/^([^巷弄號樓室\d]+?(?:大道|路|街)(?:[一二三四五六七八九十\d]+段)?)/);
     if (roadMatch) {

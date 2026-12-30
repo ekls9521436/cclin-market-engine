@@ -622,6 +622,12 @@ function extractPureRoadName(address, city, district) {
     s = s.slice(normDist.length).trim();
   }
 
+  // 剝除開頭里/鄰名稱（例：中原里民生東路二段 -> 民生東路二段）
+  const liMatch = s.match(/^([^路街大道\d]{1,4}里)(?:\d+鄰)?/);
+  if (liMatch) {
+    s = s.slice(liMatch[0].length).trim();
+  }
+
   // 先切掉 巷/弄/號/樓/室 之後的內容，避免誤抓
   const head = s.split(/[巷弄號樓室之\d]/)[0];
 
