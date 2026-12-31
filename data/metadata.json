@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "engine": "房地產市調引擎 V1.1.0",
-  "updatedAt": "2026-12-30T09:56:22.522Z",
+  "updatedAt": "2026-12-31T07:57:24.893Z",
   "lastBuildStatus": "success",
   "marketScope": {
     "taipei": "detailed",
@@ -27,34 +27,34 @@
     "moi_transaction": {
       "name": "內政部實價登錄買賣季報",
       "role": "primary",
-      "last_checked_at": "2026-12-30T09:55:34.959Z",
+      "last_checked_at": "2026-12-31T07:56:58.457Z",
       "last_success_at": "2026-12-30T09:55:34.959Z",
       "source_updated_at": "115S3",
       "record_count": 80769,
       "checksum": "6bbd82e94986a90b91c4a145ade29cb90719c21f98a9c6befe76fbd990e28ed0",
-      "status": "success",
+      "status": "unchanged",
       "error_message": null
     },
     "taipei_weekly": {
       "name": "臺北市實價周報 API",
       "role": "supplement",
-      "last_checked_at": "2026-12-30T09:56:15.137Z",
+      "last_checked_at": "2026-12-31T07:57:18.377Z",
       "last_success_at": "2026-12-30T09:56:15.137Z",
       "source_updated_at": null,
       "record_count": 855,
       "checksum": "9247b780fa303c0674a5eebaf7a4b3859480ab33c6c331b2746cfa1ec846d2b0",
-      "status": "success",
+      "status": "unchanged",
       "error_message": null
     },
     "ntpc_validation": {
       "name": "新北市實價登錄 OpenAPI（交叉驗證）",
       "role": "validation",
-      "last_checked_at": "2026-12-30T09:56:21.037Z",
+      "last_checked_at": "2026-12-31T07:57:23.638Z",
       "last_success_at": "2026-12-30T09:56:21.037Z",
       "source_updated_at": null,
       "record_count": 30,
       "checksum": "52a266791b79168b4a5fcde06e2e00a13a39e109f448c557e1be25475afbdf8a",
-      "status": "success",
+      "status": "unchanged",
       "error_message": null
     }
   },
